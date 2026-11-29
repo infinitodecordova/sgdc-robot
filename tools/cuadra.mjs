@@ -50,7 +50,7 @@ const hm = (t) => {
   return `${String(Math.floor(h / 100)).padStart(2, '0')}:${String(h % 100).padStart(2, '0')}`;
 };
 const minutoDe = (t) => Math.floor((t ?? 0) / MIN);
-const pc = (v) => (v == null ? '—' : String(v));
+const pc = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(Math.round(v * 10) / 10) : '—'); // solo números: nada de texto libre hacia la IA
 
 // ------------------------------------------------------------------ núcleo puro
 
