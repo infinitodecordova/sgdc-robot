@@ -45,6 +45,10 @@ const AMBIGUO_PCT = 2; // si otro reparto calza a menos de esto del mejor y camb
 const PESO_FINAL = 0.5; // el % final pesa la mitad (a veces se anota la meta), y como máximo 10 puntos
 const SIN_CARGA = 12; // costo de dejar un bus sin carga: siempre conviene asignar una que calce
 const MAX_REPARTOS = 20000;
+const CONSOLIDA_MIN = 15; // tramos de la MISMA patente (misma pistola u otra) con menos que esto entre fin e inicio = una carga
+const ANOTADO_HORA_MIN = 10; // hora anotada/del patio vs inicio del tramo del cargador para decidir de quién es
+const TOL_INICIO = 2; // el cargador parte más arriba que el SGDC/anotado en más que esto: le falta el primer tramo
+const CRUCE_MIN = 5; // dos cargas de una misma patente que se solapan más que esto no pueden ser del mismo bus
 
 const norma = (p) => String(p ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const ms = (d) => (d == null ? null : d instanceof Date ? d.getTime() : d?.toDate ? d.toDate().getTime() : Number(d));
@@ -128,11 +132,12 @@ function sesiones(cargas) {
       u.kwh = Math.round(((u.kwh ?? 0) + (c.kwh ?? 0)) * 100) / 100;
       u.tr.push(c.tr);
       u.ppuSgdc ??= c.ppuSgdc ?? null;
+      u.siSgdc ??= c.siSgdc ?? null;
       u.enCurso = !!c.enCurso;
     } else {
       l.push({
         pistola: c.pistola, si: c.socIni, sf: c.socFin, kwh: c.kwh, ini: ms(c.inicio), fin: ms(c.fin),
-        tr: [c.tr], ppuSgdc: c.ppuSgdc ?? null, enCurso: !!c.enCurso,
+        tr: [c.tr], ppuSgdc: c.ppuSgdc ?? null, siSgdc: c.siSgdc ?? null, enCurso: !!c.enCurso,
       });
     }
     porPistola.set(c.pistola, l);
@@ -142,7 +147,7 @@ function sesiones(cargas) {
 
 /// Patente del SGDC para cada carga de Dhemax (misma pistola, términos a ±5 min o inicios a ±20 min).
 function duenosSgdc(dhemax, sgdc) {
-  const out = dhemax.map((d) => ({ ...d, ppuSgdc: null }));
+  const out = dhemax.map((d) => ({ ...d, ppuSgdc: null, siSgdc: null }));
   for (const d of out) {
     let mejor = null;
     for (const g of sgdc) {
@@ -151,23 +156,102 @@ function duenosSgdc(dhemax, sgdc) {
       const dIni = g.inicio && d.inicio ? Math.abs(ms(g.inicio) - ms(d.inicio)) : Infinity;
       if (dFin > DUENO_FIN_MIN * MIN && dIni > DUENO_INICIO_MIN * MIN) continue;
       const score = Math.min(dFin, dIni);
-      if (!mejor || score < mejor.score) mejor = { score, ppu: norma(g.ppu) };
+      if (!mejor || score < mejor.score) mejor = { score, ppu: norma(g.ppu), si: g.socInicio ?? null };
     }
     d.ppuSgdc = mejor?.ppu ?? null;
+    d.siSgdc = mejor?.si ?? null;
   }
   return out;
+}
+
+/// Dueño de cada carga por HORA (Dhemax no sabe el bus): 1) el SGDC (misma pistola, ya resuelto en duenosSgdc);
+/// 2) el patio ([{ ppu, pistola, desde, hasta }]: qué patente estaba en esa pistola a esa hora; opcional);
+/// 3) lo anotado: el bus anotado en esa pistola cuya hora de inicio (`cargaInicio`) cae a ±10 min del inicio de la
+/// carga. El % NO empareja: solo confirma. Deja `s.dueno = { ppu, fuente: 'sgdc'|'patio'|'anotado' }`.
+function asignarDuenos(ses, buses, patio = []) {
+  for (const s of ses) s.dueno = s.ppuSgdc ? { ppu: s.ppuSgdc, fuente: 'sgdc' } : null;
+  const holgura = ANOTADO_HORA_MIN * MIN;
+  for (const s of ses) {
+    if (s.dueno || s.ini == null) continue;
+    const quienes = new Set(patio.filter((x) => x.pistola === s.pistola && ms(x.desde) != null &&
+      s.ini >= ms(x.desde) - holgura && (x.hasta == null || s.ini <= ms(x.hasta) + holgura)).map((x) => norma(x.ppu)));
+    if (quienes.size === 1) s.dueno = { ppu: [...quienes][0], fuente: 'patio' };
+  }
+  for (const b of buses) {
+    const ini = ms(b.cargaInicio);
+    const ppu = norma(b.ppu ?? b.id);
+    if (ini == null || !ppu) continue;
+    if (ses.some((s) => s.dueno?.ppu === ppu && s.ini != null && Math.abs(s.ini - ini) <= holgura)) continue;
+    const pistolas = [b.coordenada, b.incidencia === 'CAMBIO' ? b.pistolaNueva : null].filter(Boolean);
+    const cand = ses.filter((s) => !s.dueno && s.ini != null && pistolas.includes(s.pistola) && Math.abs(s.ini - ini) <= holgura)
+      .sort((x, y) => Math.abs(x.ini - ini) - Math.abs(y.ini - ini));
+    if (cand.length && (cand.length === 1 || Math.abs(cand[0].ini - ini) < Math.abs(cand[1].ini - ini))) {
+      cand[0].dueno = { ppu, fuente: 'anotado' };
+    }
+  }
+  // Una patente no puede tener dos cargas que se cruzan en hora: la que sale solo del patio o de lo anotado cede
+  // (las del SGDC con la misma patente en dos pistolas a la vez las avisa la revisión de turnos como "dobles").
+  const porPpu = new Map();
+  for (const s of ses) if (s.dueno) (porPpu.get(s.dueno.ppu) ?? porPpu.set(s.dueno.ppu, []).get(s.dueno.ppu)).push(s);
+  for (const l of porPpu.values()) {
+    for (const a of l) {
+      for (const z of l) {
+        if (a === z || a.dueno?.fuente === 'sgdc' || !a.dueno || !z.dueno || a.ini == null || z.ini == null) continue;
+        const cruza = Math.min(a.fin ?? a.ini, z.fin ?? z.ini) - Math.max(a.ini, z.ini) > CRUCE_MIN * MIN;
+        if (cruza && (z.dueno.fuente === 'sgdc' || z.ini < a.ini)) a.dueno = null;
+      }
+    }
+  }
+}
+
+/// Junta los tramos seguidos de la MISMA patente (misma pistola u otra, menos de 15 min entre el fin de uno y el
+/// inicio del siguiente) en UNA carga: % inicial del primero, % final del último, kWh sumados, inicio del primero y
+/// fin del último. Sin dueño no se junta (eso lo hace sesiones() por pistola y %).
+function consolidar(ses) {
+  const out = [];
+  const porPpu = new Map();
+  for (const s of [...ses].sort((x, y) => (x.ini ?? 0) - (y.ini ?? 0))) {
+    if (!s.dueno) {
+      out.push(s);
+      continue;
+    }
+    const l = porPpu.get(s.dueno.ppu) ?? [];
+    const u = l[l.length - 1];
+    if (u && s.ini - (u.fin ?? u.ini) < CONSOLIDA_MIN * MIN) {
+      u.tramos ??= [{ pistola: u.pistola, ini: u.ini, fin: u.fin, si: u.si, sf: u.sf, kwh: u.kwh }];
+      u.tramos.push({ pistola: s.pistola, ini: s.ini, fin: s.fin, si: s.si, sf: s.sf, kwh: s.kwh });
+      if (s.pistola === u.pistola || s.pistola === (u.continuaEn ?? u.pistola)) u.corte ??= { pct: u.sf, hora: u.fin };
+      else {
+        u.continuaEn = s.pistola;
+        u.cambio ??= { pct: u.sf, hora: u.fin };
+      }
+      u.sf = s.sf ?? u.sf;
+      u.fin = s.fin ?? u.fin;
+      u.kwh = Math.round(((u.kwh ?? 0) + (s.kwh ?? 0)) * 100) / 100;
+      u.tr.push(...s.tr);
+      u.siSgdc ??= s.siSgdc ?? null;
+      u.enCurso = !!s.enCurso;
+      continue;
+    }
+    l.push(s);
+    porPpu.set(s.dueno.ppu, l);
+    out.push(s);
+  }
+  return out.sort((x, y) => (x.ini ?? 0) - (y.ini ?? 0));
 }
 
 /**
  * Empareja los buses anotados con las cargas de Dhemax de un turno.
  * @param buses [{ id, ppu, coordenada, pctInicial, pctFinal }] (la foto del turno o el semáforo)
  * @param dhemax cargas de Dhemax del turno (de cargasDhemaxEntre)
- * @param sgdc cargas del SGDC del turno [{ ppu, pistola, inicio, fin }] (puede ir vacío si el SGDC cayó)
- * @returns { porBus: Map(id → resultado), sinAnotar: [sesión], continuadas: [texto] }
+ * @param sgdc cargas del SGDC del turno [{ ppu, pistola, inicio, fin, socInicio? }] (puede ir vacío si el SGDC cayó)
+ * @param patio (opcional) qué patente estuvo en cada pistola y cuándo [{ ppu, pistola, desde, hasta }]; la bitácora
+ *   del patio llega en la fase 2. Los buses pueden traer `cargaInicio` (hora anotada de inicio) para decidir por hora.
+ * @returns { porBus: Map(id → resultado), sinAnotar: [sesión], continuadas: [texto], cargas: [sesión], usadas: Set }
  *   resultado = { estado: 'confirmada'|'probable'|'ambigua'|'sin_carga', estricta, carga, opciones }
  *   carga = { pistola, si, sf, kwh, ini, fin (ms), tr: [..], ppuSgdc, enCurso }
  */
-export function emparejar(buses, dhemax, sgdc = []) {
+export function emparejar(buses, dhemax, sgdc = [], patio = []) {
   // Error de reserva anotado: la carga del SGDC a nombre de esa otra patente (en la pistola del bus) es del bus.
   const reservas = buses.filter((b) => b.incidencia === 'RESERVA' && b.ppuReserva);
   if (reservas.length) {
@@ -177,23 +261,40 @@ export function emparejar(buses, dhemax, sgdc = []) {
       return r ? { ...g, ppu: r.ppu ?? r.id } : g;
     });
   }
-  const ses = sesiones(duenosSgdc(dhemax.filter((c) => (c.kwh ?? 0) >= KWH_MIN), sgdc));
+  let ses = sesiones(duenosSgdc(dhemax.filter((c) => (c.kwh ?? 0) >= KWH_MIN), sgdc));
+  // Dueño de cada tramo por hora (SGDC → patio → anotado) y tramos seguidos de la misma patente = una carga.
+  asignarDuenos(ses, buses, patio);
+  ses = consolidar(ses);
   const usadas = new Set();
   const porBus = new Map();
   const conPistola = buses.filter((b) => PISTOLAS.has(b.coordenada));
   const ppus = new Set(conPistola.map((b) => norma(b.ppu ?? b.id)));
 
-  // 1. Confirmadas por el SGDC: la carga de esa pistola tiene la patente del bus.
+  // 1. Con dueño por hora (SGDC, patio o lo anotado): la carga de esa pistola tiene la patente del bus.
+  const enPistola = (s, b) => (s.tramos ?? [s]).some((t) => t.pistola === b.coordenada) ||
+    (b.incidencia === 'CAMBIO' && s.pistola === b.pistolaNueva);
   for (const b of conPistola) {
     const ppu = norma(b.ppu ?? b.id);
-    const c = ses.filter((s) => s.pistola === b.coordenada && s.ppuSgdc === ppu && !usadas.has(s))
+    const c = ses.filter((s) => s.dueno?.ppu === ppu && enPistola(s, b) && !usadas.has(s))
       .sort((x, y) => Math.abs((x.si ?? 0) - (b.pctInicial ?? x.si ?? 0)) - Math.abs((y.si ?? 0) - (b.pctInicial ?? y.si ?? 0)))[0];
     if (!c) continue;
     usadas.add(c);
     // Para corregir sin preguntar, además el % inicial tiene que calzar (si el bus cargó dos veces en el turno,
     // esta puede no ser la primera).
-    const estricta = b.pctInicial == null || c.si == null || Math.abs(c.si - b.pctInicial) <= ESTRICTO_PCT;
-    porBus.set(b.id ?? ppu, { estado: 'confirmada', estricta, carga: c, opciones: [c] });
+    // Si el cargador parte más arriba que el SGDC (o que lo anotado) le falta el primer tramo: "inicio sin dato", no
+    // una diferencia. Se usa el inicial del SGDC o el anotado.
+    const ref = c.dueno.fuente === 'sgdc' && c.siSgdc != null ? c.siSgdc : b.pctInicial;
+    const inicioSinDato = ref != null && c.si != null && c.si - ref > TOL_INICIO;
+    if (inicioSinDato) {
+      c.inicioSinDato = true;
+      c.siRef = ref;
+    }
+    const estricta = !inicioSinDato && (b.pctInicial == null || c.si == null || Math.abs(c.si - b.pctInicial) <= ESTRICTO_PCT);
+    // Por lo anotado no es evidencia independiente: queda "probable".
+    porBus.set(b.id ?? ppu, {
+      estado: c.dueno.fuente === 'anotado' ? 'probable' : 'confirmada', estricta, carga: c, opciones: [c],
+      fuente: c.dueno.fuente, inicioSinDato,
+    });
   }
 
   // 2. Las demás, pistola por pistola: el reparto de sus cargas libres entre sus buses que mejor calza en
@@ -201,7 +302,7 @@ export function emparejar(buses, dhemax, sgdc = []) {
   //    Si otro reparto calza casi igual de bien (a menos de AMBIGUO_PCT) y cambia de dueño una carga, esos buses
   //    quedan "ambigua": no se adivina. Solo cargas sin dueño en el SGDC o con un dueño que no está anotado
   //    (patente mal digitada).
-  const libre = (s) => !usadas.has(s) && (!s.ppuSgdc || !ppus.has(s.ppuSgdc));
+  const libre = (s) => !usadas.has(s) && (!s.dueno || !ppus.has(s.dueno.ppu));
   //    Los buses sin % inicial anotado no entran al reparto (le quitarían la certeza a los demás, 08-11): van
   //    al final y solo se quedan con una carga si es la única que sobra en su pistola.
   const porPistola = new Map();
@@ -328,14 +429,24 @@ export function emparejar(buses, dhemax, sgdc = []) {
   let sinAnotar = ses.filter((s) => !usadas.has(s) && !enAmbiguas.has(s) && !s.ppuSgdc &&
     (s.kwh ?? 0) >= 3 && s.si != null && s.sf != null && s.sf - s.si >= 2);
 
-  // 4. ¿Pistola mal anotada? Bus sin carga en su pistola + una sola carga sin anotar con su % inicial.
+  // 4. ¿Pistola mal anotada? Bus sin carga en su pistola + una sola carga sin anotar con su % inicial. Una carga, un
+  //    dueño: si dos buses la piden, se la lleva el de % inicial más parecido (y con empate, ninguno).
+  const pedidas = new Map(); // carga → [{ r, d }]
   for (const b of conPistola) {
     const r = porBus.get(b.id ?? norma(b.ppu));
     // También lo que anotó el bombero antes de completarla a mano (rescate.anotadoInicial).
     const refs = [b.pctInicial, b.rescate?.anotadoInicial].filter((v) => v != null);
     if (r.estado !== 'sin_carga' || !refs.length) continue;
-    const c = sinAnotar.filter((s) => refs.some((v) => Math.abs(s.si - v) <= OTRA_PISTOLA_PCT));
-    if (c.length === 1) r.otraPistola = c[0];
+    const ppu = norma(b.ppu ?? b.id);
+    const c = sinAnotar.filter((s) => (!s.dueno || s.dueno.ppu === ppu) && refs.some((v) => Math.abs(s.si - v) <= OTRA_PISTOLA_PCT));
+    if (c.length === 1) {
+      const d = Math.min(...refs.map((v) => Math.abs(c[0].si - v)));
+      pedidas.set(c[0], [...(pedidas.get(c[0]) ?? []), { r, d }]);
+    }
+  }
+  for (const [x, l] of pedidas) {
+    l.sort((p, q) => p.d - q.d);
+    if (l.length === 1 || l[0].d < l[1].d) l[0].r.otraPistola = x;
   }
   // 4b. Pistola mal anotada confirmada por el SGDC: el bus sin carga en su pistola tiene una carga a su nombre en el
   //     SGDC, en otra pistola, con su % inicial (±ESTRICTO_PCT) y una sola. Sirve para proponer la corrección.
@@ -349,7 +460,8 @@ export function emparejar(buses, dhemax, sgdc = []) {
   }
   const sugeridas = new Set([...porBus.values()].map((r) => r.otraPistola).filter(Boolean));
   sinAnotar = sinAnotar.filter((s) => !sugeridas.has(s));
-  return { porBus, sinAnotar, continuadas };
+  // `cargas` (consolidadas, con dueño por hora) y `usadas` las usa Cuadra para ver cargas con dueño sin anotar.
+  return { porBus, sinAnotar, continuadas, cargas: ses, usadas };
 }
 
 /// El % final del cargador no cuadra con la energía (más de 5 kWh por punto, o no subió con energía de verdad): dato
@@ -381,6 +493,8 @@ export function paraFirestore({ porBus, sinAnotar }) {
   const c = (s) => (s ? {
     p: s.pistola, si: s.si, sf: s.sf, kwh: s.kwh, ini: s.ini, fin: s.fin, tr: s.tr, ppuSgdc: s.ppuSgdc,
     ...(s.continuaEn ? { pc: s.continuaEn } : {}),
+    ...(s.inicioSinDato ? { sd: true } : {}),
+    ...(s.dueno && !s.ppuSgdc ? { pp: s.dueno.ppu } : {}), // patente propuesta por el patio / lo anotado
   } : null);
   return {
     buses: Object.fromEntries([...porBus].map(([id, r]) => [id, {

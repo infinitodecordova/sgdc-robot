@@ -18,6 +18,7 @@ import { readFileSync } from 'node:fs';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { recorteSeguro } from './log_seguro.mjs';
+import { Bitacora } from './bitacora.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
 
 const BASE = 'https://visual.digicar.cl';
@@ -607,6 +608,9 @@ export async function correrDigicarEnVivo({
   let rechazosLogin = 0; // rechazos de credenciales seguidos (pausa de 1 h al tercero)
   let fallosLectura = 0;
   let n = 0;
+  // Bitácora del turno (privado/bitacora_*_digicar): 1 lectura aquí y escrituras agrupadas cada 5 min.
+  const bitacora = new Bitacora({ db, tipo: 'digicar', anotarError: (e) => anotarErrorDigicar(db, e), escala });
+  await bitacora.iniciar();
 
   while (true) {
     const t0 = Date.now();
@@ -668,6 +672,7 @@ export async function correrDigicarEnVivo({
       const { buses, terminal, viajes } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
       anterior = { buses, terminal, viajes };
       const ahoraMs = Date.now();
+      await bitacora.registrar(buses, ahoraMs); // nunca lanza
       const fImp = firmaImportante(buses);
       const fMen = firmaMenor(buses);
       const cambioImp = JSON.stringify(fImp) !== JSON.stringify(firmaImpEscrita);
@@ -714,12 +719,16 @@ export async function correrDigicarEnVivo({
           `(${fallosLectura}/${DC_MAX_FALLOS_LECTURA}):`, e.message);
         fatal = fallosLectura >= DC_MAX_FALLOS_LECTURA;
       }
-      if (fatal) throw e;
+      if (fatal) {
+        await bitacora.flush(Date.now(), true);
+        throw e;
+      }
       if (e.vencido && fallosLectura === 1) continue; // vuelve a entrar al tiro
     }
     if (Date.now() + T.cada > finMs) break;
     await new Promise((r) => setTimeout(r, Math.max(0, T.cada - (Date.now() - t0))));
   }
+  await bitacora.flush(Date.now(), true);
   const dur = Math.round((Date.now() - inicio) / T.min);
   console.log(`digiCAR: fin de la corrida · ${n} lecturas en ${dur} min · ${escrituras} escrituras.`);
 }

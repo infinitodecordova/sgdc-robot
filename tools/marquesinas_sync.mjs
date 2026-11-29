@@ -23,6 +23,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
 import { recorteSeguro } from './log_seguro.mjs';
+import { Bitacora } from './bitacora.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
 
 const BASE = 'http://186.67.130.114:8091/api/v2';
@@ -400,6 +401,9 @@ export async function correrMarquesinas({
   let rechazosLogin = 0; // rechazos de credenciales seguidos (pausa de 1 h al tercero)
   let fallosLectura = 0;
   let n = 0;
+  // Bitácora del turno (privado/bitacora_*_patio): cuenta aparte del tope de escrituras del estado en vivo.
+  const bitacora = new Bitacora({ db: escribe ? db : null, tipo: 'patio', anotarError: (e) => anotarError(db, e), escala });
+  await bitacora.iniciar();
 
   const guardarCurva = async (motivo) => {
     if (!escribe || !muestrasPendientes.length) return;
@@ -445,6 +449,7 @@ export async function correrMarquesinas({
       const ahoraMs = Date.now();
       muestrasPendientes.push(...completar(buses, antes, ahoraMs, escala));
       antes = buses;
+      await bitacora.registrar(pistolas, ahoraMs); // nunca lanza
 
       const cargando = Object.values(pistolas).filter((p) => p.estado === 'cargando').length;
       const resumen = `${Object.keys(pistolas).length} pistolas, ${cargando} cargando, ${Object.keys(buses).length} conectados`;
@@ -526,6 +531,7 @@ export async function correrMarquesinas({
       const ultima = vueltas != null && n >= vueltas && !(e.vencido && fallosLectura === 1);
       if (fatal || ultima) {
         await guardarCurva('antes de salir').catch(() => {});
+        await bitacora.flush(Date.now(), true);
         throw e;
       }
       // Token vencido por primera vez: vuelve a entrar al tiro, sin esperar los 30 s.
@@ -538,6 +544,7 @@ export async function correrMarquesinas({
   }
 
   await guardarCurva('al terminar');
+  await bitacora.flush(Date.now(), true);
   const dur = Math.round((Date.now() - inicio) / T.min);
   console.log(`Marquesinas: fin de la corrida · ${n} lecturas en ${dur} min · ${escrituras} escrituras` +
     `${escribe ? '' : ' (simuladas, --probar)'}.`);

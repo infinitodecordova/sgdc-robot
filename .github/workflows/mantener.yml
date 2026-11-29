@@ -17,6 +17,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # Limpieza de las bitácoras de Cuadra (más de 40 días). Si falla, no corta el latido.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Borrar bitácoras viejas
+        continue-on-error: true
+        working-directory: tools
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: npm ci --ignore-scripts --no-audit --no-fund && node limpiar_bitacora.mjs
       - run: |
           git config user.name "robot"
           git config user.email "robot@users.noreply.github.com"

@@ -432,7 +432,8 @@ export function cambiosDhemax(b, c) {
   const poner = (k, v) => {
     if (v != null && b[k] !== v) cambios[k] = { antes: b[k] ?? null, despues: v };
   };
-  if (b.pctInicial == null || Math.abs(b.pctInicial - c.si) > 2) poner('pctInicial', c.si);
+  // Si al cargador le falta el primer tramo (inicioSinDato), su % inicial no sirve: se deja el anotado.
+  if (!c.inicioSinDato && (b.pctInicial == null || Math.abs(b.pctInicial - c.si) > 2)) poner('pctInicial', c.si);
   if (!c.enCurso && !finalDudoso(c) && (b.pctFinal == null || !calzaFinal(b.pctFinal, c.sf))) poner('pctFinal', c.sf);
   const j = c.ini ? jornadaDe(new Date(c.ini)) : null;
   cambiosJornada(b, j, poner);

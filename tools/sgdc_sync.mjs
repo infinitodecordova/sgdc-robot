@@ -457,6 +457,8 @@ async function pasada({ hacerSgdc, hacerTaller, probar = false }) {
   // lee los 48 buses.)
   // Revisión de los turnos ya cerrados contra el SGDC (solo avisa; va al final, con todo ya corregido).
   if (sgdc && !probar) fallo = (await revisar(sgdc)) || fallo;
+  // Cuadra (asistente de lo anotado contra cargadores/SGDC/patio/digiCAR): al final, con todo ya corregido.
+  if (sgdc && !probar) fallo = (await cuadra(sgdc)) || fallo;
   return { fallo, sgdc };
 }
 
@@ -472,6 +474,32 @@ async function revisar(sgdc) {
     return true;
   }
 }
+
+/// Cuadra: revisa lo anotado del turno en curso (después de la revisión de turnos). Devuelve true si falló.
+async function cuadra(sgdc) {
+  try {
+    const { correrCuadra } = await import('./cuadra.mjs');
+    await correrCuadra(db, { sgdc });
+    return false;
+  } catch (e) {
+    console.error('Falló Cuadra:', e.message);
+    await anotarError(e, 'robot SGDC').catch(() => {}); // un solo aviso por mensaje y día (id por hash)
+    return true;
+  }
+}
+
+/// Cuadra en vivo: cada ≥ 10 min mira si hay cargas nuevas o terminadas en Dhemax y solo entonces corre.
+async function cuadraEnVivo(sgdc, estado) {
+  try {
+    const { cuadraSiCambio } = await import('./cuadra.mjs');
+    return await cuadraSiCambio(db, sgdc, estado);
+  } catch (e) {
+    console.error('Falló Cuadra (en vivo):', e.message);
+    if (!esRed(e)) await anotarError(e, 'robot SGDC').catch(() => {});
+    return false;
+  }
+}
+const esRed = (e) => /fetch failed|ECONN|ETIMEDOUT|ENOTFOUND|network|socket/i.test(String(e?.message ?? e));
 
 /// Propuestas de incidencia con los cargadores (Dhemax). Devuelve true si falló.
 async function proponer(cargasSgdc = []) {
@@ -632,6 +660,7 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
   let fallosSeguidos = 0;
   let fallo = false;
   let revisoEnVivo = 0; // última revisión del patio y digiCAR en vivo
+  const estadoCuadra = {}; // { t, firma }: última vuelta de Cuadra por cambios en Dhemax
   console.log(`Vigilando los Power BI cada ${cadaMin} min (SGDC: ${ultSgdc ?? '—'}).`);
   // Pedidos de la app (botones Actualizar y Iniciar turno): listeners de 3 documentos, 1 lectura por cambio.
   const cerrarPedidos = db
@@ -674,6 +703,7 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
         fallo = (await cerrarSiFalta(sgdc)) || fallo;
         fallo = (await corregir(sgdc)) || fallo;
         fallo = (await proponer(sgdc.cargas)) || fallo;
+        fallo = (await cuadra(sgdc)) || fallo;
         hizo.push('pasada de las :40 (con el SGDC recién traído)');
       } else {
         const r = await pasada({ hacerSgdc: true, hacerTaller: true });
@@ -685,6 +715,8 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
         hizo.push('pasada de las :40 (SGDC y taller completos)');
       }
     }
+    // Cuadra con cada carga nueva o terminada de Dhemax (~5 min), como máximo cada 10 min; usa el último SGDC en memoria.
+    if (db && await cuadraEnVivo(sgdc, estadoCuadra)) hizo.push('Cuadra (cargas nuevas en Dhemax)');
     if (Date.now() - revisoEnVivo >= 4 * 60000 * escala) {
       revisoEnVivo = Date.now();
       try {

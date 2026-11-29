@@ -245,8 +245,9 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
   }
   // Cargas del cargador que no son de ningún bus anotado y que el SGDC tampoco tiene.
   for (const s of dh?.sinAnotar ?? []) {
+    const prop = s.dueno?.fuente === 'patio' ? ` Según el patio sería de ${s.dueno.ppu}.` : '';
     out.push(`Cargador ${s.pistola}: cargó ${textoCarga(s, hm)} y no quedó anotado ningún bus ` +
-      '(el SGDC tampoco tiene la carga).');
+      `(el SGDC tampoco tiene la carga).${prop}`);
   }
   // Cargas dobles que ningún bus anotado explica: igual se avisan (una es de otro bus).
   const avisadas = new Set();
