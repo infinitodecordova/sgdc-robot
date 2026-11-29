@@ -42,6 +42,9 @@ const MAX_AUTO = 10; // correcciones solas por pasada
 const MIN_ENTRE_CORRIDAS = 3 * MIN;
 const REVISAR_CADA_MIN = 30; // aunque los cargadores no cambien, se mira de nuevo (los bomberos editan el semáforo)
 
+// Dónde se edita un bus en la app (detalle del bus → botón Editar). Solo se menciona cuando el hallazgo no trae `propone`.
+const EDITAR = 'Semáforo → toca el bus → Editar';
+
 const norma = (p) => String(p ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const ms = (d) => (d == null ? null : d instanceof Date ? d.getTime() : d?.toDate ? d.toDate().getTime() : Number(d));
 const hm = (t) => {
@@ -128,7 +131,7 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
           id: `PISTOLA_${ppu}_${minutoDe(o.ini)}`, tipo: 'PISTOLA', nivel, ppu, pistola: o.pistola, iniMs: o.ini,
           propone: { coordenada: o.pistola }, pruebas: pr,
           texto: `${ppu} quedó anotado en ${b.coordenada}, pero ${porSgdc ? 'el SGDC y el cargador lo muestran' : 'el cargador muestra una carga con su % inicial'} en ${o.pistola} ` +
-            `(${hm(o.ini)}, ${pc(o.si)}→${pc(o.sf)} %). Quedó mal anotada la pistola. Se arregla en Semáforo → tarjeta del bus → Corregir, o en Editar bus.`,
+            `(${hm(o.ini)}, ${pc(o.si)}→${pc(o.sf)} %). Quedó mal anotada la pistola.`,
         });
         continue;
       }
@@ -143,7 +146,7 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
         id: `SIN_CARGA_${ppu}_${minutoDe(ini)}`, tipo: 'SIN_CARGA', nivel: 'dudoso', grave: true, ppu, pistola: b.coordenada, iniMs: ini,
         pruebas: [pAnotado(b), { fuente: 'cargador', dice: `sin carga en ${pist(b.coordenada)} desde las ${hm(ini)}`, hora: now }, ...(pat ? [pPatio(pat)] : []), pDigicar(ppu, ini)],
         texto: `${ppu} está anotado en ${b.coordenada} desde las ${hm(ini)} y el cargador no registra ninguna carga. Puede que no haya quedado bien conectado ` +
-          'o que la pistola quedó mal anotada. Revísalo con el bus y, si no cargó, corrígelo en Editar bus → Estado del bus.',
+          `o que la pistola quedó mal anotada. Revísalo con el bus y, si no cargó, corrígelo en ${EDITAR} → Estado del bus.`,
       });
       continue;
     }
@@ -157,7 +160,7 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
         id: `PATENTE_${ppu}_${minutoDe(c.ini)}`, tipo: 'PATENTE', nivel: 'propuesta', ppu, pistola: c.pistola, iniMs: c.ini,
         pruebas: [pAnotado(b), pCargador(c), ...sgdcDe(c.dueno.ppu, c).map(pSgdc)],
         texto: `El SGDC tiene la carga de ${c.pistola} (${hm(c.ini)}) a nombre de ${c.dueno.ppu}, pero calza con ${ppu} (misma pistola y % inicial). ` +
-          'Quedó mal digitada la patente en el cargador; el cargador respalda a ' + `${ppu}. Se ve en Comparar con vigilantes.`,
+          `Quedó mal digitada la patente en el SGDC; el cargador respalda a ${ppu}. Se ve en Comparar con vigilantes.`,
       });
     }
 
@@ -196,8 +199,8 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
         propone: cambio ? { incidencia: 'CAMBIO', pistolaNueva: c.continuaEn, pctCambio: c.cambio?.pct ?? null } : { incidencia: 'CORTE' },
         pruebas: base,
         texto: cambio
-          ? `${ppu}: la carga siguió en ${c.continuaEn} desde ${pc(c.cambio?.pct)} % (${hm(c.cambio?.hora)}). Es un cambio de pistola: se anota en Editar bus → Estado del bus.`
-          : `${ppu}: la carga se cortó en ${pc(c.corte.pct)} % (${hm(c.corte.hora)}) y se reconectó. Las dos partes ya se juntaron en una sola; se anota en Editar bus → Estado del bus.`,
+          ? `${ppu}: la carga siguió en ${c.continuaEn} desde ${pc(c.cambio?.pct)} % (${hm(c.cambio?.hora)}). Es un cambio de pistola.`
+          : `${ppu}: la carga se cortó en ${pc(c.corte.pct)} % (${hm(c.corte.hora)}) y se reconectó. Las dos partes ya se juntaron en una sola.`,
       });
     }
 
@@ -208,7 +211,7 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
       agregar({
         id: `PCT_INICIAL_${ppu}_${minutoDe(c.ini)}`, tipo: 'PCT_INICIAL', nivel: nivelDe(), ppu, pistola: c.pistola, iniMs: c.ini,
         propone: { pctInicial: realIni }, pruebas: base,
-        texto: `${ppu} quedó con el % inicial mal anotado: dice ${b.pctInicial} % y ${fuentes} marca ${realIni} % (${hm(c.ini)}). Se arregla en Semáforo → tarjeta del bus → Corregir.`,
+        texto: `${ppu} quedó con el % inicial mal anotado: dice ${b.pctInicial} % y ${fuentes} ${coinciden ? 'marcan' : 'marca'} ${realIni} % (${hm(c.ini)}).`,
       });
     }
     const realFin = c.sf == null || finalDudoso(c) ? null : (coinciden ? gFin : c.sf);
@@ -218,14 +221,13 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
         agregar({
           id: `PCT_META_${ppu}_${minutoDe(c.ini)}`, tipo: 'PCT_META', nivel: nivelDe(), ppu, pistola: c.pistola, iniMs: c.ini,
           propone: { pctFinal: realFin }, pruebas: base,
-          texto: `${ppu} quedó con la meta (${meta} %) anotada como % final, pero ${fuentes} dice que la carga terminó en ${realFin} % (${hm(c.fin)}). ` +
-            'Se arregla en Semáforo → tarjeta del bus → Corregir.',
+          texto: `${ppu} quedó con la meta (${meta} %) anotada como % final, pero ${fuentes} dice que la carga terminó en ${realFin} % (${hm(c.fin)}).`,
         });
       } else if (!calzaFinal(b.pctFinal, realFin, TOL)) {
         agregar({
           id: `PCT_FINAL_${ppu}_${minutoDe(c.ini)}`, tipo: 'PCT_FINAL', nivel: nivelDe(), ppu, pistola: c.pistola, iniMs: c.ini,
           propone: { pctFinal: realFin }, pruebas: base,
-          texto: `${ppu} quedó con el % final mal anotado: dice ${b.pctFinal} % y ${fuentes} marca ${realFin} % (${hm(c.fin)}). Se arregla en Semáforo → tarjeta del bus → Corregir.`,
+          texto: `${ppu} quedó con el % final mal anotado: dice ${b.pctFinal} % y ${fuentes} ${coinciden ? 'marcan' : 'marca'} ${realFin} % (${hm(c.fin)}).`,
         });
       }
     }
@@ -250,7 +252,7 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
         agregar({
           id: `PATENTE_${s.pistola}_${minutoDe(s.ini)}`, tipo: 'PATENTE', nivel: 'dudoso', pistola: s.pistola, iniMs: s.ini, pruebas: pr,
           texto: `El SGDC tiene una carga en ${s.pistola} (${hm(s.ini)}, ${s.si}→${s.sf} %) a nombre de ${dueno}, que no está en el semáforo. ` +
-            'Puede ser una patente mal digitada en el cargador. Míralo en Comparar con vigilantes.',
+            'Puede ser una patente mal digitada en el SGDC. Se ve en Comparar con vigilantes.',
         });
         continue;
       }
@@ -276,9 +278,9 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
       id: `SIN_ANOTAR_${s.pistola}_${minutoDe(s.ini)}`, tipo: 'SIN_ANOTAR', nivel, grave: true, ppu: ppuProp ?? undefined, pistola: s.pistola, iniMs: s.ini,
       propone: ppuProp ? { ppu: ppuProp, coordenada: s.pistola, pctInicial: s.si, pctFinal: s.enCurso ? null : s.sf } : null,
       pruebas: pr,
-      texto: `El cargador ${s.pistola} registra una carga (${hm(s.ini)}, ${s.si}→${s.sf} %${s.enCurso ? ', sigue cargando' : ''}) que nadie anotó. ` +
+      texto: (`El cargador ${s.pistola} registra una carga (${hm(s.ini)}, ${s.si}→${s.sf} %${s.enCurso ? ', sigue cargando' : ''}) que nadie anotó. ` +
         (ppuProp ? `Según ${por}, sería ${ppuProp}. ` : 'No hay cómo saber de qué bus es. ') +
-        'Se anota en Semáforo → tarjeta del bus, o se mira en Comparar con vigilantes.',
+        (ppuProp ? '' : `Se anota en ${EDITAR}, o se mira en Comparar con vigilantes.`)).trim(),
     });
   }
   return sal;
@@ -308,7 +310,8 @@ export function fusionar(crudos, previos = {}, accionesCrudas = {}, ahora = Date
       x.estado = 'corregido';
       x.por = p.por;
       x.corregidoEn = p.corregidoEn;
-    } else if (a?.estado === 'descartado' || p?.estado === 'descartado') {
+      if (p.antes) x.antes = p.antes;
+    } else if (a?.estado === 'descartado') { // sin acción = el admin la deshizo: se vuelve a abrir
       x.estado = 'descartado';
       x.por = a?.nombre ?? p?.por;
     } else if (a?.estado === 'aplicado') {
@@ -326,7 +329,24 @@ export function fusionar(crudos, previos = {}, accionesCrudas = {}, ahora = Date
   return out;
 }
 
+/// Frase corta (≤ 80 caracteres, sin nombres de personas) de lo que no cuadra: la ve todo usuario en el resumen.
+export function fraseCorta(h) {
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${Math.round(v * 10) / 10} %` : null);
+  const f = {
+    SIN_ANOTAR: `Carga en ${h.pistola ?? 'un cargador'} que nadie anotó`,
+    SIN_CARGA: `Anotado en ${h.pistola ?? 'una pistola'}, el cargador no ve carga`,
+    PISTOLA: h.propone?.coordenada ? `Pistola mal anotada: cargó en ${h.propone.coordenada}` : 'Pistola mal anotada',
+    PCT_INICIAL: num(h.propone?.pctInicial) ? `% inicial real: ${num(h.propone.pctInicial)}` : '% inicial mal anotado',
+    PCT_FINAL: num(h.propone?.pctFinal) ? `% final real: ${num(h.propone.pctFinal)}` : '% final mal anotado',
+    PCT_META: num(h.propone?.pctFinal) ? `Terminó en ${num(h.propone.pctFinal)}, no en la meta` : 'Anotó la meta y no terminó ahí',
+    PATENTE: 'Patente mal digitada en el SGDC',
+  }[h.tipo] ?? 'Algo no cuadra con el cargador';
+  return f.slice(0, 80);
+}
+
 /// Resumen chico del turno (lo que lee todo usuario activo). `act` lo pone quien escribe.
+/// `ppus` = hasta 3 patentes por revisar y `porRevisarCorto` = hasta 5 { ppu, pistola, tipo, frase }: así el bombero ve qué
+/// revisar sin leer el detalle (que solo lee el admin).
 export function resumir(hallazgos, { turno, sgdcAlDia = false } = {}) {
   const l = Object.values(hallazgos);
   const abiertos = l.filter((h) => h.estado === 'abierto' && !h.informativo);
@@ -339,8 +359,12 @@ export function resumir(hallazgos, { turno, sgdcAlDia = false } = {}) {
   const n = abiertos.length;
   const linea = estado === 'ok'
     ? (corregidas ? `✓ Todo cuadra (${corregidas} corregida${corregidas === 1 ? '' : 's'} sola${corregidas === 1 ? '' : 's'})` : '✓ Todo cuadra')
-    : `${estado === 'alerta' ? '⚠ ' : ''}${n} cosa${n === 1 ? '' : 's'} por revisar`;
-  return { turno, estado, corregidas, porRevisar: n, descartadas, aplicadas, informativos, linea, sgdcAlDia: !!sgdcAlDia };
+    : `${estado === 'alerta' ? '⚠ ' : ''}${n} carga${n === 1 ? '' : 's'} por revisar`;
+  // Graves primero y, dentro, por hora de inicio.
+  const orden = [...abiertos].sort((a, b) => (b.grave || b.nivel === 'dudoso') - (a.grave || a.nivel === 'dudoso') || (a.iniMs ?? 0) - (b.iniMs ?? 0));
+  const ppus = [...new Set(orden.map((h) => h.ppu).filter(Boolean))].slice(0, 3);
+  const porRevisarCorto = orden.slice(0, 5).map((h) => ({ ppu: h.ppu ?? '', pistola: h.pistola ?? '', tipo: h.tipo, frase: fraseCorta(h) }));
+  return { turno, estado, corregidas, porRevisar: n, descartadas, aplicadas, informativos, linea, sgdcAlDia: !!sgdcAlDia, ppus, porRevisarCorto };
 }
 
 /// Núcleo completo: detecta, junta con lo anterior y resume. `previos` y `acciones` son opcionales.
@@ -443,6 +467,7 @@ async function autocorregir(db, hallazgos, docsBus, { cierreMs, sgdcCubre, max =
     await batch.commit();
     Object.assign(b, campos);
     h.estado = 'corregido';
+    h.antes = Object.fromEntries(Object.entries(cambios).map(([k, v]) => [k, v.antes]));
     h.por = 'Asistente Cuadra';
     h.corregidoEn = ahora;
     n++;

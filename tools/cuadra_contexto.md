@@ -35,7 +35,7 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
 ## Dónde se arregla (solo menciona lo que corresponde)
 - **SEMÁFORO CH**: tarjeta del bus; botón "Anotar desde el patio" y los botones de propuesta del robot ("Anotar
   corte", "Anotar cambio", "Corregir").
-- **Editar PPU** (detalle del bus → editar): pistola, % inicial/final y **Estado del bus** (condición; motivo de no
+- **Editar** (Semáforo → toca el bus → botón Editar): pistola, % inicial/final y **Estado del bus** (condición; motivo de no
   carga; incidencia: Carga cortada, Cambio de pistola, Error de reserva, Falla de cargador, Otra).
 - **Comparar con vigilantes**: pestañas SGDC, Cargadores y Taller, para contrastar el semáforo con cada fuente.
 - **Historial de turnos**: turnos cerrados y sus correcciones propuestas (corrige el admin).
@@ -43,7 +43,7 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
 
 ## Tipos de error, causa típica y arreglo
 - **SIN_ANOTAR**: el cargador registra una carga que nadie anotó. Causa: se conectó y no se anotó. Arreglo: anotar
-  la pistola y el % desde el patio o Editar PPU.
+  la pistola y el % desde el patio o con Editar.
 - **SIN_CARGA**: anotado, pero el cargador no registra carga. Causa: no partió, la pistola quedó mal anotada o falló.
   Arreglo: revisar la pistola o marcar motivo de no carga.
 - **CORTE_CONTINUO**: el cargador cortó y volvió a partir; es una sola carga. Arreglo: anotar el % final real, no
