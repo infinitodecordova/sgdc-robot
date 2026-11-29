@@ -28,7 +28,7 @@ import { calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, marca
 import { chile, corteDeCierres, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
 import { turnoAnterior, ventana } from './cierre_automatico.mjs';
 import { metaYMargen } from './propuestas.mjs';
-import { claveIA, esNuevo, explicar as explicarIA } from './cuadra_ia.mjs';
+import { claveIA, esNuevo, explicar as explicarIA, explicarSemana } from './cuadra_ia.mjs';
 
 const MIN = 60000;
 const SIN_CARGA_MIN = 15; // anotado sin carga en el cargador: se espera esto desde su inicio anotado
@@ -40,6 +40,8 @@ const SGDC_AL_DIA_MIN = 90; // el SGDC publica cada ~hora (:30): más viejo que 
 const IA_REINTENTO_MIN = 15; // tras un fallo de la IA, no se vuelve a pedir antes de esto
 const MAX_AUTO = 10; // correcciones solas por pasada
 const MIN_ENTRE_CORRIDAS = 3 * MIN;
+const UMBRAL_PISTOLA = 2; // cortes + fallas en el turno para marcar una pistola "con problema"
+const MAX_PISTOLAS = 4;
 const REVISAR_CADA_MIN = 30; // aunque los cargadores no cambien, se mira de nuevo (los bomberos editan el semáforo)
 
 // Dónde se edita un bus en la app (detalle del bus → botón Editar). Solo se menciona cuando el hallazgo no trae `propone`.
@@ -367,15 +369,65 @@ export function resumir(hallazgos, { turno, sgdcAlDia = false } = {}) {
   return { turno, estado, corregidas, porRevisar: n, descartadas, aplicadas, informativos, linea, sgdcAlDia: !!sgdcAlDia, ppus, porRevisarCorto };
 }
 
+const PISTOLA_OK = /^[AB]\d{1,2}-[LR]$/;
+
+/// Cortes y fallas por pistola en el turno. Cortes = cargas consolidadas que se cortaron y volvieron a la misma pistola
+/// o que cambiaron de pistola (cuenta la que dejaron), o CORTE/CAMBIO anotados (vale el mayor de los dos, no se suman:
+/// suelen ser el mismo hecho). Fallas = FALLA_CARGADOR anotadas o veces que la pistola figuró deshabilitada en el patio
+/// (también el mayor). Devuelve [{ pistola, cortes, fallas }] solo con algo > 0, de más a menos problemas.
+export function conteoPistolas({ buses, dhemax, sgdc = [], bitacora = {} }) {
+  const res = emparejar(buses, dhemax, sgdc, patioParaEmparejar(bitacora.patio ?? []));
+  const det = new Map(); // cortes vistos en el cargador
+  const sumar = (m, p, n = 1) => { if (PISTOLA_OK.test(String(p ?? ''))) m.set(p, (m.get(p) ?? 0) + n); };
+  // Las cargas ya unidas por el cruce (con continuaEn) reemplazan a sus tramos sueltos.
+  const unidas = [...res.porBus.values()].map((r) => r.carga).filter((c) => c && (c.cambio || c.tramos));
+  const vistos = new Set(unidas.flatMap((c) => c.tr ?? []));
+  const todas = [...new Set(unidas)];
+  for (const c of res.cargas) if (!(c.tr ?? []).some((x) => vistos.has(x))) todas.push(c);
+  for (const c of todas) {
+    if (c.tramos?.length > 1) {
+      for (let i = 0; i < c.tramos.length - 1; i++) sumar(det, c.tramos[i].pistola); // misma pistola = corte; otra = cambio
+    } else if (c.cambio || c.corte) sumar(det, c.pistola);
+  }
+  const anotCorte = new Map();
+  const anotFalla = new Map();
+  for (const b of buses) {
+    if (b.incidencia === 'CORTE' || b.incidencia === 'CAMBIO') sumar(anotCorte, b.coordenada);
+    else if (b.incidencia === 'FALLA_CARGADOR') sumar(anotFalla, b.coordenada);
+  }
+  const deshab = new Map();
+  for (const i of bitacora.patio ?? []) sumar(deshab, i.g, (i.e ?? []).filter((e) => e?.[0] === 'deshabilitada').length);
+  const ids = new Set([...det.keys(), ...anotCorte.keys(), ...anotFalla.keys(), ...deshab.keys()]);
+  return [...ids].map((pistola) => ({
+    pistola,
+    cortes: Math.max(det.get(pistola) ?? 0, anotCorte.get(pistola) ?? 0),
+    fallas: Math.max(anotFalla.get(pistola) ?? 0, deshab.get(pistola) ?? 0),
+  })).filter((x) => x.cortes + x.fallas > 0)
+    .sort((a, b) => b.cortes + b.fallas - (a.cortes + a.fallas) || a.pistola.localeCompare(b.pistola));
+}
+
+/// Las pistolas con cortes + fallas ≥ 2 (máx 4) con su frase corta (≤ 70) para el resumen del turno.
+export function pistolasProblema(conteo) {
+  const s = (n) => (n === 1 ? '' : 's');
+  return conteo.filter((x) => x.cortes + x.fallas >= UMBRAL_PISTOLA).slice(0, MAX_PISTOLAS).map(({ pistola, cortes, fallas }) => {
+    const texto = fallas === 0 ? `${pistola} cortó ${cortes} carga${s(cortes)} en el turno, ojo con ese cargador.`
+      : cortes === 0 ? `${pistola} tuvo ${fallas} falla${s(fallas)} en el turno, ojo con ese cargador.`
+        : `${pistola}: ${cortes} corte${s(cortes)} y ${fallas} falla${s(fallas)} en el turno, ojo con ese cargador.`;
+    return { pistola, cortes, fallas, texto: texto.slice(0, 70) };
+  });
+}
+
 /// Núcleo completo: detecta, junta con lo anterior y resume. `previos` y `acciones` son opcionales.
+/// `pistolas` = conteo completo por pistola (va al detalle, lo usa el informe semanal).
 export function revisarCuadra({ buses, dhemax, sgdc = [], bitacora = {}, ahora, turno, sgdcAlDia = false, previos = {}, acciones = {} }) {
   const crudos = detectar({ buses, dhemax, sgdc, bitacora, ahora, sgdcAlDia });
   const hallazgos = fusionar(crudos, previos, acciones, ms(ahora));
-  return { hallazgos, resumen: resumir(hallazgos, { turno, sgdcAlDia }) };
+  const pistolas = conteoPistolas({ buses, dhemax, sgdc, bitacora });
+  return { hallazgos, pistolas, resumen: { ...resumir(hallazgos, { turno, sgdcAlDia }), pistolasProblema: pistolasProblema(pistolas) } };
 }
 
 /// Texto estable de lo que se guarda (sin `act`): sirve para escribir solo si cambió.
-export function firmaDe(resumen, hallazgos) {
+export function firmaDe(resumen, hallazgos, extra = null) {
   const orden = (o) => (Array.isArray(o) ? o.map(orden) : o && typeof o === 'object'
     ? Object.fromEntries(Object.keys(o).sort().map((k) => [k, orden(o[k])])) : o);
   const { act: _a, ...r } = resumen ?? {};
@@ -384,7 +436,7 @@ export function firmaDe(resumen, hallazgos) {
     const { textoIA: _t, ia: _i, iaClave: _c, ...resto } = x ?? {};
     return [id, resto];
   }));
-  return JSON.stringify(orden({ r, h }));
+  return JSON.stringify(orden({ r, h, ...(extra ? { x: extra } : {}) }));
 }
 
 /// Un hallazgo ya explicado por la IA conserva su explicación entre pasadas (fusionar arma cada hallazgo de cero).
@@ -417,9 +469,9 @@ async function explicarNuevos(db, hallazgos, resumen, cfg, ahora) {
 
 // ------------------------------------------------------------------ escritura
 
-const memo = { iaT: 0, turno: null, todo: null, firma: null, ult: 0, gate: null, gateT: 0, cierre: null, cierreT: 0, informes: new Set() };
+const memo = { iaT: 0, turno: null, todo: null, firma: null, ult: 0, gate: null, gateT: 0, cierre: null, cierreT: 0, informes: new Set(), semanas: new Set() };
 /// Solo para las pruebas.
-export const _reiniciar = () => { Object.assign(memo, { iaT: 0, turno: null, todo: null, firma: null, ult: 0, gate: null, gateT: 0, cierre: null, cierreT: 0, informes: new Set() }); };
+export const _reiniciar = () => { Object.assign(memo, { iaT: 0, turno: null, todo: null, firma: null, ult: 0, gate: null, gateT: 0, cierre: null, cierreT: 0, informes: new Set(), semanas: new Set() }); };
 
 const conGuiones = (dia) => `${dia.slice(0, 4)}-${dia.slice(4, 6)}-${dia.slice(6, 8)}`;
 const firmaCargas = (cargas) => cargas.map((c) => `${c.tr}${c.enCurso ? '*' : ''}`).sort().join(',');
@@ -488,6 +540,11 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
   const now = ahora.getTime();
   if (!forzar && now - memo.ult < MIN_ENTRE_CORRIDAS) return null;
   const cfg = (await db.doc('config/cuadra').get()).data() ?? {};
+  try {
+    await informeSemanal(db, { ahora, probar, config: cfg, deps });
+  } catch (e) {
+    console.warn('Cuadra: no se pudo armar el informe semanal:', e.message);
+  }
   const manual = await turnoManual(db);
   const turno = await turnoACorregir(db, ahora, manual);
   if (!turno) return console.log('Cuadra: no hay turno iniciado.');
@@ -527,7 +584,7 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
     memo.todo = (await db.doc(`cuadra/${turno}/detalle/todo`).get()).data() ?? null;
     memo.firma = memo.todo?.firma ?? null;
   }
-  const { hallazgos, resumen } = revisarCuadra({
+  const { hallazgos, resumen, pistolas } = revisarCuadra({
     buses: listaBuses, dhemax: nuevas, sgdc: sgdcNuevo, bitacora, ahora, turno, sgdcAlDia,
     previos: memo.todo?.hallazgos ?? {}, acciones,
   });
@@ -549,23 +606,23 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
       iaNueva = true;
     }
   }
-  const firma = firmaDe(resumen, hallazgos);
+  const firma = firmaDe(resumen, hallazgos, pistolas);
   memo.gate = gate; // solo si todo salió bien: si falla, la próxima corrida reintenta
   memo.gateT = now;
   console.log(`Cuadra ${turno}: ${resumen.linea} · ${resumen.porRevisar} por revisar, ${resumen.corregidas} corregidas, ` +
     `${resumen.descartadas} descartadas${cfg.auto === true ? '' : ' (autocorrección apagada)'}${sgdcAlDia ? '' : ' (SGDC no al día)'}.`);
   if (firma === memo.firma && !iaNueva) {
-    memo.todo = { ...memo.todo, hallazgos, firma, resumenIA };
+    memo.todo = { ...memo.todo, hallazgos, firma, resumenIA, pistolas };
     return { resumen, escribio: false, auto };
   }
   if (!probar) {
     const { FieldValue } = await import('firebase-admin/firestore');
     const batch = db.batch();
     batch.set(db.doc(`cuadra/${turno}`), { ...resumen, act: FieldValue.serverTimestamp() });
-    batch.set(db.doc(`cuadra/${turno}/detalle/todo`), { hallazgos, firma, ...(resumenIA ? { resumenIA } : {}), act: FieldValue.serverTimestamp() });
+    batch.set(db.doc(`cuadra/${turno}/detalle/todo`), { hallazgos, pistolas, firma, ...(resumenIA ? { resumenIA } : {}), act: FieldValue.serverTimestamp() });
     await batch.commit();
   }
-  memo.todo = { hallazgos, firma, resumenIA };
+  memo.todo = { hallazgos, firma, resumenIA, pistolas };
   memo.firma = firma;
   return { resumen, escribio: !probar, auto };
 }
@@ -594,7 +651,7 @@ async function informeDelAnterior(db, { ahora, sgdc, probar, cargasDhemax = carg
   const bitacora = await leerBitacora(db, key);
   const acciones = (await db.doc(`cuadra/${key}/detalle/acciones`).get()).data() ?? {};
   const todo = (await db.doc(`cuadra/${key}/detalle/todo`).get()).data() ?? {};
-  const { hallazgos, resumen } = revisarCuadra({
+  const { hallazgos, resumen, pistolas } = revisarCuadra({
     buses: (cierre.buses ?? []).map((b) => ({ ...b, id: b.id ?? norma(b.ppu) })), dhemax: cargas, sgdc: sgdcT, bitacora,
     ahora: cerradoMs, turno: key, sgdcAlDia, previos: todo.hallazgos ?? {}, acciones,
   });
@@ -611,10 +668,143 @@ async function informeDelAnterior(db, { ahora, sgdc, probar, cargasDhemax = carg
     const { FieldValue } = await import('firebase-admin/firestore');
     const batch = db.batch();
     batch.set(db.doc(`cuadra/${key}`), { ...resumen, cerrado: true, act: FieldValue.serverTimestamp() });
-    batch.set(db.doc(`cuadra/${key}/detalle/todo`), { hallazgos, informe, firma: firmaDe(resumen, hallazgos), ...(todo.resumenIA ? { resumenIA: todo.resumenIA } : {}), act: FieldValue.serverTimestamp() });
+    batch.set(db.doc(`cuadra/${key}/detalle/todo`), { hallazgos, pistolas, informe, firma: firmaDe(resumen, hallazgos, pistolas), ...(todo.resumenIA ? { resumenIA: todo.resumenIA } : {}), act: FieldValue.serverTimestamp() });
     await batch.commit();
   }
   memo.informes.add(key);
+}
+
+// ------------------------------------------------------------------ informe semanal
+
+const DIA_MS = 86400000;
+const MESES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+const aFecha = (d) => new Date(d).toISOString().slice(0, 10); // d en ms UTC "de calendario"
+const fechaDe = (dia) => Date.UTC(Number(dia.slice(0, 4)), Number(dia.slice(4, 6)) - 1, Number(dia.slice(6, 8)));
+
+/// Semana ISO (lunes a domingo, hora de Chile) del día `AAAAMMDD`: { clave: 'AAAA-Www', lunes, domingo, dias: ['AAAA-MM-DD' ×7] }.
+export function semanaIso(dia) {
+  const f = fechaDe(dia);
+  const lunes = f - ((new Date(f).getUTCDay() + 6) % 7) * DIA_MS;
+  const jueves = new Date(lunes + 3 * DIA_MS); // la semana ISO es la del año de su jueves
+  const anio = jueves.getUTCFullYear();
+  const semana = Math.floor((jueves.getTime() - Date.UTC(anio, 0, 1)) / DIA_MS / 7) + 1;
+  const dias = [0, 1, 2, 3, 4, 5, 6].map((i) => aFecha(lunes + i * DIA_MS));
+  return { clave: `${anio}-W${String(semana).padStart(2, '0')}`, lunes: dias[0], domingo: dias[6], dias };
+}
+
+/// La semana ISO anterior a la de `ahora` (hora de Chile).
+export const semanaAnteriorA = (ahora) => semanaIso(aFecha(fechaDe(semanaIso(chile(ahora).dia).lunes.replace(/-/g, '')) - DIA_MS).replace(/-/g, ''));
+
+/// ¿Es lunes desde las 08:00 (hora de Chile)? Desde ahí se arma el informe de la semana anterior.
+export const esHoraDelInforme = (ahora) => {
+  const { dia, hm: h } = chile(ahora);
+  return new Date(fechaDe(dia)).getUTCDay() === 1 && h >= 800;
+};
+
+const topN = (m, n) => [...m.entries()].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0]))).slice(0, n);
+
+/// Informe de la semana a partir de las fotos de turnos (sin anulados) y los detalles de Cuadra ({ turno: detalle/todo }).
+/// Todo son números, patentes y pistolas: nada de nombres.
+export function armarInformeSemana({ turnos = [], detalles = {} }) {
+  const pist = new Map();
+  const tipos = new Map();
+  const corr = { aplicadas: 0, descartadas: 0, corregidas: 0 };
+  for (const d of Object.values(detalles)) {
+    for (const x of d?.pistolas ?? []) {
+      if (!PISTOLA_OK.test(String(x?.pistola))) continue;
+      const a = pist.get(x.pistola) ?? { pistola: x.pistola, cortes: 0, fallas: 0 };
+      a.cortes += Number(x.cortes) || 0;
+      a.fallas += Number(x.fallas) || 0;
+      pist.set(x.pistola, a);
+    }
+    for (const h of Object.values(d?.hallazgos ?? {})) {
+      if (!h || h.informativo) continue;
+      if (h.tipo) tipos.set(h.tipo, (tipos.get(h.tipo) ?? 0) + 1);
+      if (h.estado === 'aplicado') corr.aplicadas++;
+      else if (h.estado === 'descartado') corr.descartadas++;
+      else if (h.estado === 'corregido') corr.corregidas++;
+    }
+  }
+  const bajo = new Map();
+  for (const t of turnos) {
+    if (t?.anulado === true) continue;
+    for (const b of t.buses ?? []) {
+      if (!b?.coordenada || typeof b.pctFinal !== 'number' || b.pctFinal <= 0) continue;
+      const ini = ms(b.cargaInicio);
+      const { meta, margen } = metaYMargen(ini != null ? chile(new Date(ini)).hm : t.turno === 'AM' ? 1200 : 2200);
+      if (b.pctFinal < meta - margen) {
+        const ppu = norma(b.ppu ?? b.id);
+        if (ppu) bajo.set(ppu, (bajo.get(ppu) ?? 0) + 1);
+      }
+    }
+  }
+  return {
+    pistolas: [...pist.values()].filter((x) => x.cortes + x.fallas > 0)
+      .sort((a, b) => b.cortes + b.fallas - (a.cortes + a.fallas) || a.pistola.localeCompare(b.pistola)).slice(0, 5),
+    errores: topN(tipos, 6).map(([tipo, n]) => ({ tipo, n })),
+    bajoMeta: topN(bajo, 5).map(([ppu, n]) => ({ ppu, n })),
+    correcciones: corr,
+  };
+}
+
+const fechaCorta = (f) => `${Number(f.slice(8, 10))} ${MESES[Number(f.slice(5, 7)) - 1]}`;
+
+/// Texto fijo (armado por reglas) y línea corta (≤ 60) del informe semanal.
+export function textoSemana(informe, sem) {
+  const p = informe.pistolas[0];
+  const e = informe.errores[0];
+  const b = informe.bajoMeta[0];
+  const c = informe.correcciones;
+  const partes = [`Semana del ${fechaCorta(sem.lunes)} al ${fechaCorta(sem.domingo)}.`];
+  partes.push(p ? `Pistola con más problemas: ${p.pistola} (${p.cortes} corte${p.cortes === 1 ? '' : 's'}, ${p.fallas} falla${p.fallas === 1 ? '' : 's'}).`
+    : 'Ninguna pistola con cortes ni fallas.');
+  if (e) partes.push(`Hallazgo más repetido: ${e.tipo} (${e.n}).`);
+  if (b) partes.push(`Bus más veces bajo la meta: ${b.ppu} (${b.n}).`);
+  partes.push(`Corregidas por Cuadra ${c.corregidas}, aplicadas ${c.aplicadas}, descartadas ${c.descartadas}.`);
+  const linea = p ? `Semana ${fechaCorta(sem.lunes)}–${fechaCorta(sem.domingo)}: ${p.pistola} fue la que más cortó`
+    : `Semana ${fechaCorta(sem.lunes)}–${fechaCorta(sem.domingo)}: sin pistolas con problemas`;
+  return { texto: partes.join(' '), linea: linea.slice(0, 60) };
+}
+
+/// Informe de la semana anterior (los lunes desde las 08:00, una vez; si falla, la próxima pasada reintenta).
+/// Lecturas: 1 (¿ya está?) + ~14 turnos + hasta 14 detalles + 1-2 del tope de IA. Escrituras: 2 (+1 de la IA).
+/// Devuelve la clave si lo escribió, o null.
+export async function informeSemanal(db, { ahora = new Date(), probar = false, config = {}, deps = {} } = {}) {
+  if (!esHoraDelInforme(ahora)) return null;
+  const sem = semanaAnteriorA(ahora);
+  if (memo.semanas.has(sem.clave)) return null;
+  const id = `cuadra/semana_${sem.clave}`;
+  if ((await db.doc(id).get()).exists) {
+    memo.semanas.add(sem.clave);
+    return null;
+  }
+  const q = await db.collection('turnos').where('dia', '>=', sem.lunes).where('dia', '<=', sem.domingo).get();
+  const turnos = q.docs.map((d) => ({ id: d.id, ...d.data() })).filter((t) => t.anulado !== true && ['AM', 'PM'].includes(t.turno));
+  if (!turnos.length) {
+    console.log(`Cuadra: sin turnos en la semana ${sem.clave}; no se arma el informe.`);
+    memo.semanas.add(sem.clave);
+    return null;
+  }
+  const detalles = {};
+  for (const t of turnos) {
+    const k = `${t.dia.replace(/-/g, '')}_${t.turno}`;
+    const d = (await db.doc(`cuadra/${k}/detalle/todo`).get()).data();
+    if (d) detalles[k] = d;
+  }
+  const informe = armarInformeSemana({ turnos, detalles });
+  const { texto, linea } = textoSemana(informe, sem);
+  const { explicarSemana: ia = explicarSemana } = deps;
+  const textoIA = probar ? null : await ia({ informe, config, db, ahora });
+  console.log(`Cuadra ${sem.clave}: informe semanal (${turnos.length} turnos, ${informe.pistolas.length} pistolas con problemas${textoIA ? ', con IA' : ''}).`);
+  if (!probar) {
+    const { FieldValue } = await import('firebase-admin/firestore');
+    const batch = db.batch();
+    batch.set(db.doc(id), { tipo: 'semana', semana: sem.clave, desde: sem.lunes, hasta: sem.domingo, turnos: turnos.length, linea, act: FieldValue.serverTimestamp() });
+    batch.set(db.doc(`${id}/detalle/todo`), { informe, texto, ...(textoIA ? { textoIA, ia: true } : {}), act: FieldValue.serverTimestamp() });
+    await batch.commit();
+  }
+  memo.semanas.add(sem.clave);
+  return sem.clave;
 }
 
 /// Para el vigilante: cada ≥ 10 min mira (en Dhemax, no en Firestore) si hay cargas nuevas o que terminaron; solo si
