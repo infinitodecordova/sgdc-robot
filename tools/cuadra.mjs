@@ -8,7 +8,8 @@
 // Hallazgo = { id, tipo, nivel: 'seguro'|'propuesta'|'dudoso', estado: 'abierto'|'corregido'|'aplicado'|'descartado'|
 //   'resuelto', ppu?, pistola?, grave?, informativo?, visto, texto, propone: { campo: valor }|null,
 //   pruebas: [{ fuente: 'sgdc'|'cargador'|'patio'|'digicar'|'anotado', dice, hora }] }.
-// Tipos: SIN_ANOTAR, SIN_CARGA, CORTE_CONTINUO, PISTOLA, PCT_INICIAL, PCT_FINAL, PCT_META, PATENTE, INICIO_SIN_DATO.
+// Tipos: SIN_ANOTAR, SIN_CARGA, CORTE_CONTINUO, PISTOLA, PCT_INICIAL, PCT_FINAL, PCT_META, PATENTE, INICIO_SIN_DATO, TALLER
+// (TALLER: solo informativo, bus marcado PT que cargó y el reporte de taller al día ya no tiene; sin `propone`).
 //
 // Nivel de prueba (prompt_cuadra.md §3):
 //   seguro   = el SGDC y el cargador coinciden (misma patente por hora en el SGDC, cargador consolidado ±3 y fin ±3), o
@@ -32,7 +33,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { enTerminal, leerBitacora, patioParaEmparejar } from './bitacora.mjs';
 import { calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
-import { chile, corteDeCierres, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
+import { chile, condicionDe, corteDeCierres, estadoTaller, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
 import { turnoAnterior, ventana } from './cierre_automatico.mjs';
 import { metaYMargen } from './propuestas.mjs';
 import { claveIA, esNuevo, explicar as explicarIA, explicarSemana } from './cuadra_ia.mjs';
@@ -67,7 +68,7 @@ const pc = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(Math.rou
 // ------------------------------------------------------------------ núcleo puro
 
 /// Hallazgos "crudos" (todos abiertos) de lo anotado frente a las demás fuentes.
-export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcAlDia = false }) {
+export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcAlDia = false, taller = null }) {
   const now = ms(ahora);
   const digicar = bitacora.digicar ?? [];
   const patio = bitacora.patio ?? [];
@@ -242,6 +243,23 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
     }
   }
 
+  // --- marcado PT que cargó, pero el reporte de taller (al día y con buses) ya no lo tiene: informativo, nada se aplica solo.
+  // Sin reporte de taller en la pasada (`taller` nulo o no ok) se salta. Un PT puesto a mano por una persona no se acusa.
+  if (taller?.ok) {
+    for (const b of buses) {
+      const ppu = norma(b.ppu ?? b.id);
+      const porPersona = b.condicionPor?.uid && b.condicionPor.uid !== 'robot';
+      if (condicionDe(b) !== 'PT' || porPersona || taller.enTaller.has(ppu)) continue;
+      if (!PISTOLAS.has(b.coordenada) || b.pctInicial == null) continue;
+      agregar({
+        id: `TALLER_${ppu}`, tipo: 'TALLER', nivel: 'propuesta', informativo: true, ppu, pistola: b.coordenada,
+        pruebas: [pAnotado(b)],
+        texto: `${ppu} sigue marcado en taller (PT) pero cargó en ${pist(b.coordenada)} y el reporte de taller ya no lo tiene. ` +
+          'Si ya salió, se quita en Semáforo → toca el bus → Editar → Estado del bus → condición (o en Comparar con vigilantes → Taller).',
+      });
+    }
+  }
+
   // --- cargas del cargador que nadie anotó
   const ambiguas = new Set([...res.porBus.values()].flatMap((r) => (r.estado === 'ambigua' ? r.opciones : [])));
   const enSugeridas = new Set([...res.porBus.values()].map((r) => r.otraPistola).filter(Boolean));
@@ -284,7 +302,7 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
       }
     }
     agregar({
-      id: `SIN_ANOTAR_${s.pistola}_${minutoDe(s.ini)}`, tipo: 'SIN_ANOTAR', nivel, grave: true, ppu: ppuProp ?? undefined, pistola: s.pistola, iniMs: s.ini,
+      id: `SIN_ANOTAR_${s.pistola}_${minutoDe(s.ini)}`, tipo: 'SIN_ANOTAR', nivel, grave: true, ppu: ppuProp ?? null, pistola: s.pistola, iniMs: s.ini,
       propone: ppuProp ? { ppu: ppuProp, coordenada: s.pistola, pctInicial: s.si, pctFinal: s.enCurso ? null : s.sf } : null,
       pruebas: pr,
       texto: (`El cargador ${s.pistola} registra una carga (${hm(s.ini)}, ${s.si}→${s.sf} %${s.enCurso ? ', sigue cargando' : ''}) que nadie anotó. ` +
@@ -349,6 +367,7 @@ export function fraseCorta(h) {
     PCT_FINAL: num(h.propone?.pctFinal) ? `% final real: ${num(h.propone.pctFinal)}` : '% final mal anotado',
     PCT_META: num(h.propone?.pctFinal) ? `Terminó en ${num(h.propone.pctFinal)}, no en la meta` : 'Anotó la meta y no terminó ahí',
     PATENTE: 'Patente mal digitada en el SGDC',
+    TALLER: 'Marcado en taller, pero ya no figura',
   }[h.tipo] ?? 'Algo no cuadra con el cargador';
   return f.slice(0, 80);
 }
@@ -426,8 +445,8 @@ export function pistolasProblema(conteo) {
 
 /// Núcleo completo: detecta, junta con lo anterior y resume. `previos` y `acciones` son opcionales.
 /// `pistolas` = conteo completo por pistola (va al detalle, lo usa el informe semanal).
-export function revisarCuadra({ buses, dhemax, sgdc = [], bitacora = {}, ahora, turno, sgdcAlDia = false, previos = {}, acciones = {} }) {
-  const crudos = detectar({ buses, dhemax, sgdc, bitacora, ahora, sgdcAlDia });
+export function revisarCuadra({ buses, dhemax, sgdc = [], bitacora = {}, ahora, turno, sgdcAlDia = false, previos = {}, acciones = {}, taller = null }) {
+  const crudos = detectar({ buses, dhemax, sgdc, bitacora, ahora, sgdcAlDia, taller });
   const hallazgos = fusionar(crudos, previos, acciones, ms(ahora));
   const pistolas = conteoPistolas({ buses, dhemax, sgdc, bitacora });
   return { hallazgos, pistolas, resumen: { ...resumir(hallazgos, { turno, sgdcAlDia }), pistolasProblema: pistolasProblema(pistolas) } };
@@ -538,7 +557,7 @@ async function autocorregir(db, hallazgos, docsBus, { cierreMs, sgdcCubre, max =
 /// Una corrida de Cuadra sobre el turno en curso (y, una vez por turno, el informe del que acaba de cerrarse).
 /// `sgdc` = { cargas, datos } de la última pasada del SGDC (puede ser null). `forzar` salta el filtro de "nada cambió".
 /// Lecturas por corrida (turno ya iniciado): config/cuadra 1, config/app 1, semáforo 48, bitácora 2, acciones 1,
-/// cierres 4 (cada 10 min), todo 1 (solo la primera vez del turno en el proceso) y config/autoSgdc 1 (solo si hay algo
+/// cierres 4 (cada 10 min), taller/flota 1, todo 1 (solo la primera vez del turno en el proceso) y config/autoSgdc 1 (solo si hay algo
 /// que corregir). Si nada cambió desde la última (cargadores, SGDC) y pasaron < 30 min, solo las 2 primeras.
 /// Escrituras: 2 (resumen + detalle), solo si cambió la firma.
 export async function correrCuadra(db, { sgdc = null, probar = false, forzar = false, ahora = new Date(), buses = null, deps = {} } = {}) {
@@ -591,9 +610,16 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
     memo.todo = (await db.doc(`cuadra/${turno}/detalle/todo`).get()).data() ?? null;
     memo.firma = memo.todo?.firma ?? null;
   }
+  // Reporte de taller (1 lectura por revisión): si no se puede leer o está atrasado/vacío, se salta el hallazgo TALLER.
+  let taller = null;
+  try {
+    taller = estadoTaller((await db.doc('taller/flota').get()).data() ?? {}, ahora);
+  } catch (e) {
+    console.warn('Cuadra: no se pudo leer el reporte de taller, se salta TALLER:', e.message);
+  }
   const { hallazgos, resumen, pistolas } = revisarCuadra({
     buses: listaBuses, dhemax: nuevas, sgdc: sgdcNuevo, bitacora, ahora, turno, sgdcAlDia,
-    previos: memo.todo?.hallazgos ?? {}, acciones,
+    previos: memo.todo?.hallazgos ?? {}, acciones, taller,
   });
   let auto = 0;
   if (cfg.auto === true && !probar) {
@@ -771,6 +797,7 @@ export const NOMBRES_TIPO = {
   PCT_META: 'terminó bajo la meta',
   PATENTE: 'patente distinta',
   INICIO_SIN_DATO: 'inicio sin dato del cargador',
+  TALLER: 'marcado en taller y ya no figura',
 };
 export const nombreTipo = (tipo) => NOMBRES_TIPO[tipo] ?? String(tipo).toLowerCase().replace(/_/g, ' ');
 

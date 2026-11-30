@@ -26,6 +26,13 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
   y 100 al recién conectar.
 - **digiCAR**: GPS y batería de cada bus; dice si el bus estaba en el terminal.
 - **Planillón ICR**: programa de salidas de buses.
+- **Taller (PT)**: bus que mantenimiento tiene no operativo. Mantenimiento publica el reporte "Estado buses taller" en un
+  Power BI que el robot trae cerca de las :30 de cada hora. Un robot (corrección automática del taller, si el admin la
+  dejó encendida) marca PT a los que aparecen en el reporte y se lo quita a los que salen; un PT puesto a mano por una
+  persona no se quita solo. **Un bus en taller puede cargar o no**: PT va aparte de la carga, y si está en el terminal
+  con poca batería conviene intentar conectarlo antes de que operaciones lo mande a servicio. Los talleres externos (ej.
+  Santa Cecilia) son lugares fijos de digiCAR de tipo taller: ahí el bus no está en el terminal. Un PT que el reporte ya
+  no trae y que digiCAR ve en el terminal o circulando quiere decir que **ya salió del taller** y se le quita el PT.
 
 ## Reglas
 - Turnos: diurno 07:30–20:00, nocturno 20:00–07:30. Una carga pertenece al turno que la cerró.
@@ -45,7 +52,10 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
   corte", "Anotar cambio", "Corregir").
 - **Editar** (Semáforo → toca el bus → botón Editar): pistola, % inicial/final y **Estado del bus** (condición; motivo de no
   carga; incidencia: Carga cortada, Cambio de pistola, Error de reserva, Falla de cargador, Otra).
-- **Comparar con vigilantes**: pestañas SGDC, Cargadores y Taller, para contrastar el semáforo con cada fuente.
+- **Comparar con vigilantes**: pestañas SGDC, Cargadores y Taller, para contrastar el semáforo con cada fuente. En la
+  pestaña **Taller** se marca o quita PT según el reporte de taller.
+- **Quitar o poner PT**: Semáforo → toca el bus → Editar → tarjeta **Estado del bus** → Condición; o el botón "Quitar PT" /
+  "Marcar PT" del consejo de Cuadra; o la pestaña Taller de Comparar con vigilantes.
 - **Historial de turnos**: turnos cerrados y sus correcciones propuestas (corrige el admin).
 - **Cuadra**: apartado con los hallazgos del turno (lo ve el admin).
 
@@ -64,6 +74,9 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
 - **PATENTE**: la patente del SGDC no calza con la anotada. Causa típica: patente mal digitada en el SGDC o error de
   reserva. Arreglo: confirmar la patente; si fue reserva, anotar "Error de reserva".
 - **INICIO_SIN_DATO**: el cargador no informó el inicio. No es error del bombero; se espera el dato.
+- **TALLER**: el bus está marcado PT, cargó en el turno y el reporte de taller (al día) ya no lo tiene. Es solo informativo:
+  si ya salió, se quita el PT (ver "Quitar o poner PT"); si sigue en taller y cargó, está bien (un bus en taller puede
+  cargar). No se aplica solo y nunca se acusa un PT puesto a mano.
 - Datos atrasados: SGDC pegado o cargador que informa el final tarde; se vuelve a revisar solo.
 
 ## Tono
