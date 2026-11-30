@@ -903,7 +903,7 @@ export async function rehacerSemana(db, clave, { ahora = new Date(), probar = fa
 }
 
 /// Cada cuánto mira Cuadra en vivo (15 min; antes 10: menos vueltas, y con el semáforo en memoria ya no leen 48 docs).
-export const CUADRA_CADA_MS = 15 * MIN;
+export const CUADRA_CADA_MS = 10 * MIN; // decisión del jefe (30-11): Cuadra es el supervisor de datos; con el semáforo en memoria casi no cuesta lecturas
 
 /// Para el vigilante: cada ≥ 15 min mira (en Dhemax, no en Firestore) si hay cargas nuevas o que terminaron; solo si
 /// cambió corre Cuadra con el último SGDC en memoria. `estado` = objeto que guarda el vigilante entre vueltas.
