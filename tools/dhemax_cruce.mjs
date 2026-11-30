@@ -189,6 +189,24 @@ function asignarDuenos(ses, buses, patio = []) {
       cand[0].dueno = { ppu, fuente: 'anotado' };
     }
   }
+  // Primer tramo de un bus anotado: un tramo sin dueño en la pistola del bus que empieza a ±15 min de su hora anotada, o que
+  // termina menos de 15 min antes de su tramo ya identificado, es parte de la MISMA carga (reconexión antes de anotarla).
+  // Si dos buses lo reclaman no se adivina.
+  for (const s of ses) {
+    if (s.dueno || s.ini == null) continue;
+    const reclaman = new Set();
+    for (const b of buses) {
+      const ini = ms(b.cargaInicio);
+      const ppu = norma(b.ppu ?? b.id);
+      if (ini == null || !ppu) continue;
+      const pistolas = [b.coordenada, b.incidencia === 'CAMBIO' ? b.pistolaNueva : null].filter(Boolean);
+      if (!pistolas.includes(s.pistola)) continue;
+      const suyas = ses.filter((x) => x.dueno?.ppu === ppu && x.ini != null);
+      const antes = suyas.some((x) => x.dueno.fuente !== 'sgdc' && x.ini > s.ini && x.ini - (s.fin ?? s.ini) < CONSOLIDA_MIN * MIN);
+      if (antes || (!suyas.length && Math.abs(s.ini - ini) <= CONSOLIDA_MIN * MIN)) reclaman.add(ppu);
+    }
+    if (reclaman.size === 1) s.dueno = { ppu: [...reclaman][0], fuente: 'anotado' };
+  }
   // Una patente no puede tener dos cargas que se cruzan en hora: la que sale solo del patio o de lo anotado cede
   // (las del SGDC con la misma patente en dos pistolas a la vez las avisa la revisión de turnos como "dobles").
   const porPpu = new Map();

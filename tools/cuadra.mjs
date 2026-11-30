@@ -40,7 +40,8 @@ import { claveIA, esNuevo, explicar as explicarIA, explicarSemana } from './cuad
 
 const MIN = 60000;
 const SIN_CARGA_MIN = 15; // anotado sin carga en el cargador: se espera esto desde su inicio anotado
-const SIN_ANOTAR_MIN = 10; // carga sin anotar: se espera esto para que el bombero alcance a anotarla
+const SIN_ANOTAR_MIN = 15; // carga sin anotar: se espera esto para que el bombero alcance a anotarla
+const SIN_ANOTAR_PATIO_MIN = 25; // con patente conectada según el patio y aún no anotada: se espera más
 const HORA_MIN = 10; // hora anotada / del patio vs inicio de la carga
 const TOL = 3; // % inicial y final contra el consolidado
 const TOL_META = 2;
@@ -264,12 +265,14 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
   const ambiguas = new Set([...res.porBus.values()].flatMap((r) => (r.estado === 'ambigua' ? r.opciones : [])));
   const enSugeridas = new Set([...res.porBus.values()].map((r) => r.otraPistola).filter(Boolean));
   const sinAnotar = (s) => !res.usadas.has(s) && !ambiguas.has(s) && !enSugeridas.has(s) && (s.kwh ?? 0) >= 3 && s.si != null && s.sf != null &&
-    s.sf - s.si >= 2 && now - s.ini >= SIN_ANOTAR_MIN * MIN;
+    s.sf - s.si >= 2;
   for (const s of res.cargas) {
     if (!sinAnotar(s)) continue;
     const dueno = s.dueno?.ppu ?? null;
     const duenoAnotado = dueno ? porPpu.get(dueno) : null;
     if (dueno && duenoAnotado && PISTOLAS.has(duenoAnotado.coordenada)) continue; // su segunda carga: no es de este aviso
+    // Espera para que el bombero alcance a anotarla: más si el patio ya dice qué bus está conectado.
+    if (now - s.ini < (s.dueno?.fuente === 'patio' ? SIN_ANOTAR_PATIO_MIN : SIN_ANOTAR_MIN) * MIN) continue;
     const pr = [pCargador(s), ...(s.ppuSgdc ? sgdc.filter((g) => norma(g.ppu) === s.ppuSgdc && g.pistola === s.pistola).map((g) => pSgdc({ ...g, ini: ms(g.inicio), fin: ms(g.fin) })) : [])];
     let ppuProp = null;
     let nivel = 'dudoso';
@@ -305,7 +308,10 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
       id: `SIN_ANOTAR_${s.pistola}_${minutoDe(s.ini)}`, tipo: 'SIN_ANOTAR', nivel, grave: true, ppu: ppuProp ?? null, pistola: s.pistola, iniMs: s.ini,
       propone: ppuProp ? { ppu: ppuProp, coordenada: s.pistola, pctInicial: s.si, pctFinal: s.enCurso ? null : s.sf } : null,
       pruebas: pr,
-      texto: (`El cargador ${s.pistola} registra una carga (${hm(s.ini)}, ${s.si}→${s.sf} %${s.enCurso ? ', sigue cargando' : ''}) que nadie anotó. ` +
+      texto: (s.dueno?.fuente === 'patio'
+        ? `${ppuProp} está conectado en ${s.pistola} desde las ${hm(s.ini)} (${s.si} %) y aún no está anotado.`
+        : '') ||
+        (`El cargador ${s.pistola} registra una carga (${hm(s.ini)}, ${s.si}→${s.sf} %${s.enCurso ? ', sigue cargando' : ''}) que nadie anotó. ` +
         (ppuProp ? `Según ${por}, sería ${ppuProp}. ` : 'No hay cómo saber de qué bus es. ') +
         (ppuProp ? '' : `Se anota en ${EDITAR}, o se mira en Comparar con vigilantes.`)).trim(),
     });
