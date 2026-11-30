@@ -449,9 +449,25 @@ export function pistolasProblema(conteo) {
   });
 }
 
+/// Un cierre de turno sin "Limpiar semáforo" deja en los buses la pistola y los % del turno anterior. Si lo anotado es
+/// de antes del último cierre/limpieza (`cierreMs`), para los hallazgos de ESTE turno el bus cuenta como sin carga
+/// anotada (se conserva lo demás: condición, ruta, etc.). La hora de lo anotado: la más reciente entre `cargaInicio` y
+/// `cargaFin`; si no hay, la de la última edición del bus (`actualizado`); si tampoco, se toma como de este turno.
+/// No se usa en el informe del turno cerrado (trabaja sobre la foto del turno).
+export function sinCargaVieja(b, cierreMs) {
+  if (cierreMs == null) return b;
+  const hay = !!b.coordenada || b.pctInicial != null || b.pctFinal != null;
+  if (!hay) return b;
+  const horas = [ms(b.cargaInicio), ms(b.cargaFin)].filter((x) => x != null && Number.isFinite(x));
+  const hora = horas.length ? Math.max(...horas) : ms(b.actualizado);
+  if (hora == null || !Number.isFinite(hora) || hora > cierreMs) return b;
+  return { ...b, coordenada: null, pctInicial: null, pctFinal: null, cargaInicio: null, cargaFin: null };
+}
+
 /// Núcleo completo: detecta, junta con lo anterior y resume. `previos` y `acciones` son opcionales.
 /// `pistolas` = conteo completo por pistola (va al detalle, lo usa el informe semanal).
-export function revisarCuadra({ buses, dhemax, sgdc = [], bitacora = {}, ahora, turno, sgdcAlDia = false, previos = {}, acciones = {}, taller = null }) {
+export function revisarCuadra({ buses: busesCrudos, dhemax, sgdc = [], bitacora = {}, ahora, turno, sgdcAlDia = false, previos = {}, acciones = {}, taller = null, cierreMs = null }) {
+  const buses = cierreMs == null ? busesCrudos : busesCrudos.map((b) => sinCargaVieja(b, cierreMs));
   const crudos = detectar({ buses, dhemax, sgdc, bitacora, ahora, sgdcAlDia, taller });
   const hallazgos = fusionar(crudos, previos, acciones, ms(ahora));
   const pistolas = conteoPistolas({ buses, dhemax, sgdc, bitacora });
@@ -625,7 +641,7 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
   }
   const { hallazgos, resumen, pistolas } = revisarCuadra({
     buses: listaBuses, dhemax: nuevas, sgdc: sgdcNuevo, bitacora, ahora, turno, sgdcAlDia,
-    previos: memo.todo?.hallazgos ?? {}, acciones, taller,
+    previos: memo.todo?.hallazgos ?? {}, acciones, taller, cierreMs,
   });
   let auto = 0;
   if (cfg.auto === true && !probar) {
