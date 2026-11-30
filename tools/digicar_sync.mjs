@@ -20,6 +20,8 @@ import { fileURLToPath } from 'node:url';
 import { recorteSeguro } from './log_seguro.mjs';
 import { Bitacora } from './bitacora.mjs';
 import { leerFlota } from './flota_ppus.mjs';
+import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelDia } from './digicar_fallas.mjs';
+import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
 import { evaluarGpsPegado, puedeAvisarPegado, textoAvisoPegado } from './gps_pegado.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
 
@@ -353,7 +355,20 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
     const tienePos = f.lat != null && f.lng != null && !gp.pegado;
     const dist = terminal && tienePos ? Math.round(metros(terminal, f)) : null;
     const lugar = gp.pegado ? null : lugarDe(f, lugares, dist != null && dist <= 800);
+    // Odómetro pegado (el bus anda y el odómetro no sube) y odómetro de la primera lectura del día (km de hoy).
+    const prev = anterior.buses?.[f.ppu];
+    const enRuta = tienePos && dist > RADIO_CERCA && !lugar;
+    const od = evaluarOdometro({
+      odometro: f.odometro, soc: f.soc, lat: f.lat, lng: f.lng, enTerminal: dist == null ? null : dist <= RADIO_TERMINAL,
+      enRuta, anterior: prev, ahoraMs,
+    });
+    const tsOd = (v) => (v == null ? null : Timestamp.fromDate(new Date(v)));
     buses[f.ppu] = {
+      ...odoDelDia({ odometro: f.odometro, anterior: prev, ahoraMs }),
+      odoFecha: tsOd(od.odoFecha),
+      odoSoc: od.odoSoc,
+      odoAndaDesde: tsOd(od.odoAndaDesde),
+      odoPegado: od.pegado,
       soc: f.soc,
       fecha: f.socTs ? Timestamp.fromDate(f.socTs) : null,
       odometro: f.odometro,
@@ -614,6 +629,11 @@ export async function correrDigicarEnVivo({
   // Bitácora del turno (privado/bitacora_*_digicar): 1 lectura aquí y escrituras agrupadas cada 5 min.
   const bitacora = new Bitacora({ db, tipo: 'digicar', anotarError: (e) => anotarErrorDigicar(db, e), escala });
   await bitacora.iniciar();
+  // Registro de fallas (digicar/fallas): 1 lectura del registro y 1 del reporte de taller por corrida.
+  const fallas = await iniciarFallas(db);
+  // Vueltas (digicar/vueltas): 1 lectura por corrida; se escribe al cerrar vueltas (agrupado, máx. 1 cada 5 min).
+  const vueltas = await iniciarVueltas(db);
+  let pasadaAnteriorMs = ms(guardado.actualizado) ?? 0; // hora de la pasada de `anterior` (para no medir con datos viejos)
 
   while (true) {
     const t0 = Date.now();
@@ -672,10 +692,14 @@ export async function correrDigicarEnVivo({
         }
       }
 
+      const previos = Date.now() - pasadaAnteriorMs <= 15 * 60 * 1000 ? anterior.buses : {};
       const { buses, terminal, viajes } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
       anterior = { buses, terminal, viajes };
       const ahoraMs = Date.now();
+      pasadaAnteriorMs = ahoraMs;
+      await pasadaVueltas({ db, vueltas, buses, previos, ahoraMs, FieldValue }); // nunca lanza
       await bitacora.registrar(buses, ahoraMs); // nunca lanza
+      await pasadaFallas({ db, fallas, flota, mios, buses, ahoraMs, FieldValue }); // nunca lanza
       const fImp = firmaImportante(buses);
       const fMen = firmaMenor(buses);
       const cambioImp = JSON.stringify(fImp) !== JSON.stringify(firmaImpEscrita);
@@ -724,6 +748,7 @@ export async function correrDigicarEnVivo({
       }
       if (fatal) {
         await bitacora.flush(Date.now(), true);
+        await guardarVueltasAlFinal(db, vueltas, FieldValue);
         throw e;
       }
       if (e.vencido && fallosLectura === 1) continue; // vuelve a entrar al tiro
@@ -732,8 +757,74 @@ export async function correrDigicarEnVivo({
     await new Promise((r) => setTimeout(r, Math.max(0, T.cada - (Date.now() - t0))));
   }
   await bitacora.flush(Date.now(), true);
+  await guardarVueltasAlFinal(db, vueltas, FieldValue);
   const dur = Math.round((Date.now() - inicio) / T.min);
   console.log(`digiCAR: fin de la corrida · ${n} lecturas en ${dur} min · ${escrituras} escrituras.`);
+}
+
+/// Seguimiento de fallas de digiCAR: lee el registro guardado y los buses del reporte de taller (1 vez por corrida).
+async function iniciarFallas(db) {
+  try {
+    const reg = (await db.doc('digicar/fallas').get()).data() ?? {};
+    const taller = (await db.doc('taller/flota').get()).data()?.buses ?? {};
+    return {
+      seguimiento: new SeguimientoFallas({ registro: reg, ultimaEscrituraMs: ms(reg.act) ?? 0 }),
+      taller: new Set(Object.keys(taller).map(ppuClave)),
+    };
+  } catch (e) {
+    console.warn('digiCAR: no se pudo leer el registro de fallas:', e.message);
+    return null;
+  }
+}
+
+/// Medición de vueltas: lee digicar/vueltas (con las vueltas abiertas de la corrida anterior).
+async function iniciarVueltas(db) {
+  try {
+    const doc = (await db.doc('digicar/vueltas').get()).data() ?? null;
+    return new SeguimientoVueltas({ doc, ultimaEscrituraMs: ms(doc?.act) ?? 0 });
+  } catch (e) {
+    console.warn('digiCAR: no se pudo leer digicar/vueltas:', e.message);
+    return null;
+  }
+}
+
+async function pasadaVueltas({ db, vueltas, buses, previos, ahoraMs, FieldValue }) {
+  if (!vueltas) return;
+  try {
+    const r = vueltas.evaluar(buses, previos, ahoraMs);
+    if (r.cerradas) console.log(resumenVueltasLog(r.porRuta));
+    if (r.escribir) await db.doc('digicar/vueltas').set({ ...r.doc, act: FieldValue.serverTimestamp() });
+  } catch (e) {
+    console.warn('digiCAR: falló la medición de vueltas:', e.message);
+  }
+}
+
+/// Al terminar la corrida deja guardadas las vueltas abiertas (se retoman en la siguiente).
+async function guardarVueltasAlFinal(db, vueltas, FieldValue) {
+  if (!vueltas) return;
+  try {
+    const r = vueltas.alFinal(Date.now());
+    if (r.escribir) await db.doc('digicar/vueltas').set({ ...r.doc, act: FieldValue.serverTimestamp() });
+  } catch (e) {
+    console.warn('digiCAR: no se pudieron guardar las vueltas abiertas:', e.message);
+  }
+}
+
+/// Una pasada del registro de fallas. Nunca rompe la sincronización.
+async function pasadaFallas({ db, fallas, flota, mios, buses, ahoraMs, FieldValue }) {
+  if (!fallas) return;
+  try {
+    const filas = new Map(mios.map((f) => [f.ppu, f]));
+    const enLugarTaller = new Set(Object.entries(buses).filter(([, b]) => b.lugarTipo === 'taller').map(([p]) => p));
+    const actuales = fallasActuales({ flota, filas, buses, taller: fallas.taller, enLugarTaller, ahoraMs });
+    const { escribir, registro } = fallas.seguimiento.evaluar(actuales, ahoraMs);
+    const linea = resumenLog(actuales);
+    if (linea !== fallas.ultimaLinea) console.log(linea); // al empezar y cuando cambia (no una por minuto)
+    fallas.ultimaLinea = linea;
+    if (escribir) await db.doc('digicar/fallas').set({ ...registro, act: FieldValue.serverTimestamp() });
+  } catch (e) {
+    console.warn('digiCAR: falló el registro de fallas:', e.message);
+  }
 }
 
 async function anotarErrorDigicar(db, e) {
