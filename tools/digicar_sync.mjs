@@ -19,6 +19,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { recorteSeguro } from './log_seguro.mjs';
 import { Bitacora } from './bitacora.mjs';
+import { evaluarGpsPegado, puedeAvisarPegado, textoAvisoPegado } from './gps_pegado.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
 
 const BASE = 'https://visual.digicar.cl';
@@ -331,7 +332,9 @@ async function leerRutas(db, FieldValue) {
 
 /// Calcula el estado de cada bus comparando con la pasada anterior ([anterior] = lo último guardado
 /// o, en el loop, la lectura anterior en memoria). Devuelve { buses, terminal, viajes }.
-async function calcularBuses(mios, anterior, lugares, rutas, Timestamp) {
+const avisosPegado = new Map(); // ppu → última vez que se avisó en el log (máx. 1 por hora)
+
+export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, { ahoraMs = Date.now(), log = console.log } = {}) {
   // Centro del terminal: se recalcula cuando hay hartos buses juntos; si no, se usa el guardado.
   let terminal = buscarTerminal(mios);
   if (!terminal) terminal = anterior.terminal ?? null;
@@ -341,9 +344,14 @@ async function calcularBuses(mios, anterior, lugares, rutas, Timestamp) {
   const { ubicarEnRuta } = await import('./rutas_red.mjs');
   for (const f of mios) {
     if (f.soc == null) continue;
-    const tienePos = f.lat != null && f.lng != null;
+    // GPS pegado: posición vieja pero el odómetro sube. No se afirma dónde está (ver gps_pegado.mjs).
+    const gp = evaluarGpsPegado({ posTs: f.posTs, odometro: f.odometro, anterior: anterior.buses?.[f.ppu], ahoraMs });
+    if (gp.pegado && puedeAvisarPegado(avisosPegado, f.ppu, ahoraMs)) {
+      log(textoAvisoPegado(f.ppu, ahoraMs - f.posTs.getTime(), gp.km));
+    }
+    const tienePos = f.lat != null && f.lng != null && !gp.pegado;
     const dist = terminal && tienePos ? Math.round(metros(terminal, f)) : null;
-    const lugar = lugarDe(f, lugares, dist != null && dist <= 800);
+    const lugar = gp.pegado ? null : lugarDe(f, lugares, dist != null && dist <= 800);
     buses[f.ppu] = {
       soc: f.soc,
       fecha: f.socTs ? Timestamp.fromDate(f.socTs) : null,
@@ -351,6 +359,9 @@ async function calcularBuses(mios, anterior, lugares, rutas, Timestamp) {
       lat: f.lat,
       lng: f.lng,
       posFecha: f.posTs ? Timestamp.fromDate(f.posTs) : null,
+      gpsPegado: gp.pegado,
+      gpsPegadoDesde: gp.pegado ? Timestamp.fromDate(f.posTs) : null,
+      gpsRefOdo: gp.refOdo, // odómetro en que se congeló la posición
       dist, // metros al terminal
       // -1 se acerca al terminal, 1 se aleja, 0 igual o sin dato (comparado con la pasada anterior)
       tendencia: (() => {
@@ -373,9 +384,12 @@ async function calcularBuses(mios, anterior, lugares, rutas, Timestamp) {
         const f0 = previa?.fecha?.toDate?.();
         return f0 && Date.now() - f0 < 6 * 3600 * 1000 ? previa : null;
       })(),
-      ...permanencia(anterior.buses?.[f.ppu], lugar, dist == null ? null : dist <= RADIO_TERMINAL, f, Timestamp, viajes),
+      // Con GPS pegado no se mide ningún viaje ni se anota salida de lugar: queda sin lugar.
+      ...(gp.pegado
+        ? { aqui: null, aquiDesde: null, salioDe: null }
+        : permanencia(anterior.buses?.[f.ppu], lugar, dist == null ? null : dist <= RADIO_TERMINAL, f, Timestamp, viajes)),
       // En qué recorrido y sentido va, y cuántos km le faltan (solo en ruta: ni en el terminal ni en un lugar fijo).
-      recorrido: (dist != null && dist <= RADIO_TERMINAL) || (lugar && !lugar.cerca)
+      recorrido: gp.pegado || (dist != null && dist <= RADIO_TERMINAL) || (lugar && !lugar.cerca)
         ? null
         : ubicarEnRuta(rutas, f, anterior.buses?.[f.ppu], anterior.buses?.[f.ppu]?.recorrido),
       lugar: lugar?.nombre ?? null,
@@ -531,7 +545,7 @@ function firmaImportante(buses) {
   const r = {};
   for (const [ppu, b] of Object.entries(buses ?? {})) {
     r[ppu] = [b.enTerminal, b.aqui, b.lugar, b.lugarCerca, ms(b.salida?.fecha), b.salioDe?.lugar,
-      b.recorrido?.ruta, b.recorrido?.sentido].join('|');
+      b.recorrido?.ruta, b.recorrido?.sentido, b.gpsPegado === true].join('|');
   }
   return r;
 }
@@ -546,7 +560,8 @@ function describirCambios(antes, ahora, buses) {
     if (antes[ppu] === f) continue;
     const [t0, aqui0] = (antes[ppu] ?? '').split('|');
     const [t1, aqui1] = f.split('|');
-    if (t0 !== t1 && t1 === 'true') l.push(`${ppu} llegó al terminal`);
+    if (f.split('|')[8] === 'true' && (antes[ppu] ?? '').split('|')[8] !== 'true') l.push(`${ppu} GPS sin actualizar, se mueve`);
+    else if (t0 !== t1 && t1 === 'true') l.push(`${ppu} llegó al terminal`);
     else if (t0 !== t1 && t1 === 'false') l.push(`${ppu} salió del terminal`);
     else if (aqui0 !== aqui1 && aqui1) l.push(`${ppu} en ${aqui1}`);
     else if (aqui0 !== aqui1 && aqui0) l.push(`${ppu} salió de ${aqui0}`);
