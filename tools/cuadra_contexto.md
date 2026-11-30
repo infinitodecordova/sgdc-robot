@@ -8,6 +8,11 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
 - **PPU / patente**: identifica al bus (ej. SRPK12).
 - **Pistola**: conector de carga. 26 pistolas: A1-L … A6-R (ML2) y B7-L … B13-R (ML1). Cada cargador tiene dos
   pistolas, L y R, que comparten potencia.
+- **Fila**: los buses se estacionan en fila y la fila n (1 a 14) la forman la pistola A n y la B n:
+  1 = A1-L + B7-L · 2 = A1-R + B7-R · 3 = A2-L + B8-L · 4 = A2-R + B8-R · 5 = A3-L + B9-L · 6 = A3-R + B9-R ·
+  7 = A4-L + B10-L · 8 = A4-R + B10-R · 9 = A5-L + B11-L · 10 = A5-R + B11-R · 11 = A6-L + B12-L · 12 = A6-R + B12-R ·
+  13 = B13-L solo · 14 = B13-R solo. Sirve para que los dos buses de una fila terminen de cargar a la par y salgan
+  juntos; una fila "descuadrada" es la que termina con más de 30 min de diferencia.
 - **SoC / %**: batería del bus. **% inicial** al conectar, **% final** al desconectar. **kWh**: energía entregada.
 - **Jornada** M / T / N (mañana, tarde, noche), según la hora en que empezó la carga.
 - **Condición del bus**: PT (en taller), AV (avería), FS (fuera de servicio), OT (otro terminal). **OP**: operativo,
@@ -26,6 +31,9 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
 - Turnos: diurno 07:30–20:00, nocturno 20:00–07:30. Una carga pertenece al turno que la cerró.
 - Meta de carga al desconectar: 95 % de 07:30 a 20:00 y 100 % de 20:00 a 07:30. Un margen menor (5 puntos de día,
   3 de noche) no es problema.
+- **Una carga por turno**: por norma cada bus carga una sola vez por turno. Excepciones: una incidencia (carga
+  cortada, falla del cargador, cambio de pistola) o que el bus esté en pruebas. Un bus que cortó y quedó bajo la meta
+  menos el margen sí vuelve a conectarse.
 - Tolerancias: contra el SGDC 2 puntos; contra el cargador ±3 puntos.
 - Entre 95 y 100 % la carga es lenta (ecualización): es normal que demore, no es falla.
 - Una carga tiene un solo dueño (un bus). Si el cargador se corta y sigue en la misma pistola, es una sola carga.

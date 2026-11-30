@@ -226,7 +226,10 @@ Recibes un JSON "informe" con la semana anterior de la electrolinera: "pistolas"
 (tipos de hallazgo de Cuadra y cuántas veces), "bajoMeta" (buses que terminaron bajo la meta y cuántas veces) y
 "correcciones". Responde SOLO un JSON { "resumen" } de máximo ${MAX_SEMANA} caracteres, en tono de compañero de equipo
 ("Esta semana B11-R fue la que más cortó…"): lo más importante primero, qué mirar la próxima semana. Español chileno
-simple. Usa solo los datos recibidos. No culpes a ninguna persona.`;
+simple. Usa solo los datos recibidos. No culpes a ninguna persona. Nombra a una pistola como "la que más cortó" solo si
+está sola en la lista de "pistolas" o tiene más problemas que las demás; si hay empate, dilo sin elegir una. Si
+"pistolas" viene vacía, di que no hubo pistolas con problemas repetidos. Los tipos de "errores" dilos con palabras
+humanas (PISTOLA = pistola mal anotada, SIN_ANOTAR = carga sin anotar, PCT_FINAL = % final distinto), no con el código.`;
 
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 

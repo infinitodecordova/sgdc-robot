@@ -21,8 +21,15 @@
 //   cuadra/{turno}/detalle/todo     { hallazgos, firma, act, informe? }  (lo lee el admin)
 //   cuadra/{turno}/detalle/acciones { [id]: { estado: 'aplicado'|'descartado', por, nombre, fecha } }  (admin)
 //   config/cuadra                   { auto: bool }  autocorrección de los hallazgos 'seguro' (apagada por defecto)
+//
+// Rehacer el informe de una semana a mano (sobrescribe `cuadra/semana_AAAA-Www`; lo corre el usuario en su PC con
+// tools/serviceAccount.json, o con FIREBASE_SERVICE_ACCOUNT; la IA solo si hay GEMINI_API_KEY):
+//   cd tools && node cuadra.mjs --semana 2026-W48 --rehacer             (agrega --probar para solo ver el texto, sin
+//                                                                         escribir, y --sin-ia para no pedir la IA)
 // Solo se escribe si cambió el contenido (firma sin `act`). Costo de lecturas por corrida: ver correrCuadra.
 
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { enTerminal, leerBitacora, patioParaEmparejar } from './bitacora.mjs';
 import { calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
 import { chile, corteDeCierres, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
@@ -748,43 +755,71 @@ export function armarInformeSemana({ turnos = [], detalles = {} }) {
 }
 
 const fechaCorta = (f) => `${Number(f.slice(8, 10))} ${MESES[Number(f.slice(5, 7)) - 1]}`;
+/// "23–29 nov" (o "30 nov–6 dic" si cruza de mes).
+const rangoSemana = (sem) => (sem.lunes.slice(5, 7) === sem.domingo.slice(5, 7)
+  ? `${Number(sem.lunes.slice(8, 10))}–${fechaCorta(sem.domingo)}`
+  : `${fechaCorta(sem.lunes)}–${fechaCorta(sem.domingo)}`);
+
+/// Nombres humanos de los tipos de hallazgo (los mismos de `nombresTipoCuadra` en lib/data/cuadra.dart, en minúscula).
+export const NOMBRES_TIPO = {
+  SIN_ANOTAR: 'carga sin anotar',
+  SIN_CARGA: 'anotado sin carga',
+  CORTE_CONTINUO: 'carga cortada o cambio de pistola',
+  PISTOLA: 'pistola mal anotada',
+  PCT_INICIAL: '% inicial distinto',
+  PCT_FINAL: '% final distinto',
+  PCT_META: 'terminó bajo la meta',
+  PATENTE: 'patente distinta',
+  INICIO_SIN_DATO: 'inicio sin dato del cargador',
+};
+export const nombreTipo = (tipo) => NOMBRES_TIPO[tipo] ?? String(tipo).toLowerCase().replace(/_/g, ' ');
+
+const problemas = (x) => x.cortes + x.fallas;
+
+/// Las pistolas con problemas repetidos de la semana: las que suman ≥ 2 cortes + fallas (el informe viene ordenado de
+/// más a menos). La "destacada" es la primera solo si ninguna otra empata con ella.
+export function pistolasDeLaSemana(informe) {
+  const repetidas = (informe.pistolas ?? []).filter((x) => problemas(x) >= UMBRAL_PISTOLA);
+  const [p, q] = repetidas;
+  return { repetidas, destacada: p && !(q && problemas(q) === problemas(p)) ? p : null };
+}
 
 /// Texto fijo (armado por reglas) y línea corta (≤ 60) del informe semanal.
 export function textoSemana(informe, sem) {
-  const p = informe.pistolas[0];
+  const { repetidas, destacada: p } = pistolasDeLaSemana(informe);
   const e = informe.errores[0];
   const b = informe.bajoMeta[0];
   const c = informe.correcciones;
+  const s = (n) => (n === 1 ? '' : 's');
   const partes = [`Semana del ${fechaCorta(sem.lunes)} al ${fechaCorta(sem.domingo)}.`];
-  partes.push(p ? `Pistola con más problemas: ${p.pistola} (${p.cortes} corte${p.cortes === 1 ? '' : 's'}, ${p.fallas} falla${p.fallas === 1 ? '' : 's'}).`
-    : 'Ninguna pistola con cortes ni fallas.');
-  if (e) partes.push(`Hallazgo más repetido: ${e.tipo} (${e.n}).`);
+  if (p) partes.push(`Pistola con más problemas: ${p.pistola} (${p.cortes} corte${s(p.cortes)}, ${p.fallas} falla${s(p.fallas)}).`);
+  else if (repetidas.length > 1) {
+    const top = repetidas.filter((x) => problemas(x) === problemas(repetidas[0]));
+    partes.push(`Pistolas con problemas parejos: ${top.map((x) => x.pistola).join(', ')} (${problemas(top[0])} cada una).`);
+  } else partes.push('Ninguna pistola con problemas repetidos.');
+  if (e) partes.push(`Hallazgo más repetido: ${nombreTipo(e.tipo)} (${e.n}).`);
   if (b) partes.push(`Bus más veces bajo la meta: ${b.ppu} (${b.n}).`);
   partes.push(`Corregidas por Cuadra ${c.corregidas}, aplicadas ${c.aplicadas}, descartadas ${c.descartadas}.`);
-  const linea = p ? `Semana ${fechaCorta(sem.lunes)}–${fechaCorta(sem.domingo)}: ${p.pistola} fue la que más cortó`
-    : `Semana ${fechaCorta(sem.lunes)}–${fechaCorta(sem.domingo)}: sin pistolas con problemas`;
-  return { texto: partes.join(' '), linea: linea.slice(0, 60) };
+  const cola = p ? `${p.pistola} fue la que más ${p.cortes >= p.fallas ? 'cortó' : 'falló'}` : 'sin pistolas con problemas repetidos';
+  return { texto: partes.join(' '), linea: `Semana ${rangoSemana(sem)}: ${cola}`.slice(0, 60) };
 }
 
-/// Informe de la semana anterior (los lunes desde las 08:00, una vez; si falla, la próxima pasada reintenta).
-/// Lecturas: 1 (¿ya está?) + ~14 turnos + hasta 14 detalles + 1-2 del tope de IA. Escrituras: 2 (+1 de la IA).
-/// Devuelve la clave si lo escribió, o null.
-export async function informeSemanal(db, { ahora = new Date(), probar = false, config = {}, deps = {} } = {}) {
-  if (!esHoraDelInforme(ahora)) return null;
-  const sem = semanaAnteriorA(ahora);
-  if (memo.semanas.has(sem.clave)) return null;
+/// La semana ISO de una clave "AAAA-Www" (null si no es una clave válida).
+export function semanaDeClave(clave) {
+  const m = /^(\d{4})-W(\d{2})$/.exec(String(clave).trim());
+  if (!m || Number(m[2]) < 1 || Number(m[2]) > 53) return null;
+  const enero4 = Date.UTC(Number(m[1]), 0, 4); // el 4 de enero siempre cae en la semana 1
+  const lunes1 = enero4 - ((new Date(enero4).getUTCDay() + 6) % 7) * DIA_MS;
+  const sem = semanaIso(aFecha(lunes1 + (Number(m[2]) - 1) * 7 * DIA_MS).replace(/-/g, ''));
+  return sem.clave === `${m[1]}-W${m[2]}` ? sem : null;
+}
+
+/// Arma y guarda el informe de la semana `sem` (lee los turnos y detalles de esos 7 días). Devuelve null si no hay turnos.
+async function armarYGuardarSemana(db, sem, { probar, config, deps, ahora }) {
   const id = `cuadra/semana_${sem.clave}`;
-  if ((await db.doc(id).get()).exists) {
-    memo.semanas.add(sem.clave);
-    return null;
-  }
   const q = await db.collection('turnos').where('dia', '>=', sem.lunes).where('dia', '<=', sem.domingo).get();
   const turnos = q.docs.map((d) => ({ id: d.id, ...d.data() })).filter((t) => t.anulado !== true && ['AM', 'PM'].includes(t.turno));
-  if (!turnos.length) {
-    console.log(`Cuadra: sin turnos en la semana ${sem.clave}; no se arma el informe.`);
-    memo.semanas.add(sem.clave);
-    return null;
-  }
+  if (!turnos.length) return null;
   const detalles = {};
   for (const t of turnos) {
     const k = `${t.dia.replace(/-/g, '')}_${t.turno}`;
@@ -794,7 +829,9 @@ export async function informeSemanal(db, { ahora = new Date(), probar = false, c
   const informe = armarInformeSemana({ turnos, detalles });
   const { texto, linea } = textoSemana(informe, sem);
   const { explicarSemana: ia = explicarSemana } = deps;
-  const textoIA = probar ? null : await ia({ informe, config, db, ahora });
+  // A la IA solo le llegan las pistolas con problemas repetidos: si no, nombra "la que más cortó" con 1 corte.
+  const paraIA = { ...informe, pistolas: pistolasDeLaSemana(informe).repetidas };
+  const textoIA = probar ? null : await ia({ informe: paraIA, config, db, ahora });
   console.log(`Cuadra ${sem.clave}: informe semanal (${turnos.length} turnos, ${informe.pistolas.length} pistolas con problemas${textoIA ? ', con IA' : ''}).`);
   if (!probar) {
     const { FieldValue } = await import('firebase-admin/firestore');
@@ -803,8 +840,33 @@ export async function informeSemanal(db, { ahora = new Date(), probar = false, c
     batch.set(db.doc(`${id}/detalle/todo`), { informe, texto, ...(textoIA ? { textoIA, ia: true } : {}), act: FieldValue.serverTimestamp() });
     await batch.commit();
   }
+  return { informe, texto, linea, textoIA, turnos: turnos.length };
+}
+
+/// Informe de la semana anterior (los lunes desde las 08:00, una vez; si falla, la próxima pasada reintenta).
+/// Lecturas: 1 (¿ya está?) + ~14 turnos + hasta 14 detalles + 1-2 del tope de IA. Escrituras: 2 (+1 de la IA).
+/// Devuelve la clave si lo escribió, o null.
+export async function informeSemanal(db, { ahora = new Date(), probar = false, config = {}, deps = {} } = {}) {
+  if (!esHoraDelInforme(ahora)) return null;
+  const sem = semanaAnteriorA(ahora);
+  if (memo.semanas.has(sem.clave)) return null;
+  if ((await db.doc(`cuadra/semana_${sem.clave}`).get()).exists) {
+    memo.semanas.add(sem.clave);
+    return null;
+  }
+  const r = await armarYGuardarSemana(db, sem, { probar, config, deps, ahora });
+  if (!r) console.log(`Cuadra: sin turnos en la semana ${sem.clave}; no se arma el informe.`);
   memo.semanas.add(sem.clave);
-  return sem.clave;
+  return r ? sem.clave : null;
+}
+
+/// A mano: vuelve a armar y SOBRESCRIBE el informe de una semana (p. ej. tras cambiar el texto fijo). Sirve cualquier
+/// semana pasada. Devuelve { clave, ...informe } o null si esa semana no tiene turnos. `probar` no escribe.
+export async function rehacerSemana(db, clave, { ahora = new Date(), probar = false, config = {}, deps = {} } = {}) {
+  const sem = semanaDeClave(clave);
+  if (!sem) throw new Error(`Semana inválida "${clave}": use AAAA-Www (ej. 2026-W48)`);
+  const r = await armarYGuardarSemana(db, sem, { probar, config, deps, ahora });
+  return r ? { clave: sem.clave, ...r } : null;
 }
 
 /// Para el vigilante: cada ≥ 10 min mira (en Dhemax, no en Firestore) si hay cargas nuevas o que terminaron; solo si
@@ -823,4 +885,32 @@ export async function cuadraSiCambio(db, sgdc, estado, { ahora = new Date(), cad
   await correrCuadra(db, { sgdc, forzar: true, ahora, deps });
   estado.firma = firma; // si falló, se reintenta en la próxima vuelta
   return true;
+}
+
+// ------------------------------------------------------------------ a mano: rehacer el informe de una semana
+
+async function principal(args) {
+  const i = args.indexOf('--semana');
+  const clave = i >= 0 ? args[i + 1] : null;
+  if (!clave || !args.includes('--rehacer') || !semanaDeClave(clave)) {
+    console.error('Uso: node cuadra.mjs --semana AAAA-Www --rehacer [--probar] [--sin-ia]   (ej. --semana 2026-W48)');
+    process.exitCode = 1;
+    return;
+  }
+  const probar = args.includes('--probar');
+  const { default: admin } = await import('firebase-admin');
+  admin.initializeApp({
+    credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT
+      ?? readFileSync(new URL('./serviceAccount.json', import.meta.url), 'utf8'))),
+  });
+  const db = admin.firestore();
+  const config = { ...((await db.doc('config/cuadra').get()).data() ?? {}), ...(args.includes('--sin-ia') ? { ia: false } : {}) };
+  const r = await rehacerSemana(db, clave, { probar, config });
+  if (!r) return console.log(`Sin turnos en la semana ${clave}: no se escribió nada.`);
+  console.log(`${r.linea}\n${r.texto}${r.textoIA ? `\nIA: ${r.textoIA}` : ''}`);
+  console.log(probar ? '(prueba: no se escribió nada)' : `Listo: cuadra/semana_${r.clave} sobrescrito.`);
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  principal(process.argv.slice(2)).catch((e) => { console.error(e.message); process.exitCode = 1; });
 }
