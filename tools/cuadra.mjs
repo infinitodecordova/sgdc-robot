@@ -902,9 +902,12 @@ export async function rehacerSemana(db, clave, { ahora = new Date(), probar = fa
   return r ? { clave: sem.clave, ...r } : null;
 }
 
-/// Para el vigilante: cada ≥ 10 min mira (en Dhemax, no en Firestore) si hay cargas nuevas o que terminaron; solo si
+/// Cada cuánto mira Cuadra en vivo (15 min; antes 10: menos vueltas, y con el semáforo en memoria ya no leen 48 docs).
+export const CUADRA_CADA_MS = 15 * MIN;
+
+/// Para el vigilante: cada ≥ 15 min mira (en Dhemax, no en Firestore) si hay cargas nuevas o que terminaron; solo si
 /// cambió corre Cuadra con el último SGDC en memoria. `estado` = objeto que guarda el vigilante entre vueltas.
-export async function cuadraSiCambio(db, sgdc, estado, { ahora = new Date(), cadaMs = 10 * MIN, deps = {} } = {}) {
+export async function cuadraSiCambio(db, sgdc, estado, { ahora = new Date(), cadaMs = CUADRA_CADA_MS, leerBuses = null, deps = {} } = {}) {
   const { cargasDhemax = cargasDhemaxEntre, marcar = marcarEnCurso, hay = hayDhemax } = deps;
   if (!hay() || ahora.getTime() - (estado.t ?? 0) < cadaMs) return false;
   estado.t = ahora.getTime();
@@ -915,7 +918,7 @@ export async function cuadraSiCambio(db, sgdc, estado, { ahora = new Date(), cad
   await marcar(cargas, ahora.getTime());
   const firma = `${turno}|${firmaCargas(cargas)}`;
   if (firma === estado.firma) return false;
-  await correrCuadra(db, { sgdc, forzar: true, ahora, deps });
+  await correrCuadra(db, { sgdc, forzar: true, ahora, deps, buses: leerBuses ? await leerBuses() : null });
   estado.firma = firma; // si falló, se reintenta en la próxima vuelta
   return true;
 }

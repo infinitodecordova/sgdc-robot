@@ -12,6 +12,7 @@
 // escribe solo cuando hay una propuesta nueva.
 import { calzaFinal, emparejar, cargasDhemaxEntre, finalDudoso, hayDhemax, marcarEnCurso } from './dhemax_cruce.mjs';
 import { adminEnTurno, chile, turnoACorregir } from './auto_correccion.mjs';
+import { docsSemaforo } from './semaforo_vivo.mjs';
 import { ventana } from './cierre_automatico.mjs';
 
 const hm = (ms) => new Date(ms).toLocaleTimeString('es-CL', { timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -161,7 +162,8 @@ async function autoCorrigeSola(db, ahora) {
 
 /// [cargasSgdc] = cargas del SGDC ya traídas por el vigilante (aCarga: { ppu, pistola, inicio, fin, socInicio, socFin,
 /// estado }); sin ellas solo se proponen CAMBIO y CORTE, como antes.
-export async function proponerIncidencias(db, cargasSgdc = []) {
+/// [leerBuses] (opcional): docs del semáforo en memoria del vigilante; sin él, get() de la colección.
+export async function proponerIncidencias(db, cargasSgdc = [], { leerBuses = null } = {}) {
   if (!hayDhemax()) return;
   const ahora = new Date();
   const turno = await turnoACorregir(db, ahora); // 'AAAAMMDD_AM' / '_PM', o null (turnos manuales sin iniciar)
@@ -183,7 +185,7 @@ export async function proponerIncidencias(db, cargasSgdc = []) {
     porPpu.get(k).push(c);
   }
   const autoCorrige = sgdc.length ? await autoCorrigeSola(db, ahora) : false;
-  const docs = (await db.collection('semaforoch').get()).docs;
+  const docs = await docsSemaforo(db, leerBuses);
   const buses = docs.map((d) => ({ id: d.id, ...d.data() }));
   const dh = emparejar(buses, cargas, sgdc);
   const batch = db.batch();

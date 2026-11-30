@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { recorteSeguro } from './log_seguro.mjs';
 import { PEDIDOS, escucharPedidos } from './pedidos.mjs';
+import { iniciarSemaforoVivo, lineaSemaforoVivo } from './semaforo_vivo.mjs';
+import { leerFlota } from './flota_ppus.mjs';
 import { corridaActiva, lanzarWorkflow } from './github_respaldo.mjs';
 
 const TERMINAL = 'Camilo Henriquez';
@@ -350,20 +352,8 @@ async function sincronizarSgdc(probar) {
   return { cargas, datos: horaReporte(actualizado) };
 }
 
-/// PPU del semáforo. Se guarda en un solo documento y se rehace una vez al día
-/// (así cada pasada lee 1 documento y no los 48 buses).
-async function obtenerFlota() {
-  if (!db) return null;
-  const ref = db.doc('privado/flota');
-  const g = await ref.get();
-  const edad = Date.now() - (g.data()?.fecha?.toMillis?.() ?? 0);
-  if (g.exists && Array.isArray(g.data().ppus) && edad < 24 * 3600 * 1000) return new Set(g.data().ppus);
-  const s = await db.collection('semaforoch').get();
-  const flota = new Set(s.docs.map((d) => ppuClave(d.data().ppu ?? d.id)));
-  const { Timestamp } = await import('firebase-admin/firestore');
-  await ref.set({ ppus: [...flota], fecha: Timestamp.now() });
-  return flota;
-}
+/// PPU del semáforo (privado/flota, 1 lectura; se rehace una vez al día): ver flota_ppus.mjs.
+const obtenerFlota = () => (db ? leerFlota(db) : null);
 
 // ------------------------------------------------------------ Buses en taller
 // Reporte público "Estado buses taller" (STP operaciones). Solo se guardan los buses
@@ -479,7 +469,8 @@ async function revisar(sgdc) {
 async function cuadra(sgdc) {
   try {
     const { correrCuadra } = await import('./cuadra.mjs');
-    await correrCuadra(db, { sgdc });
+    const leer = leerBuses();
+    await correrCuadra(db, { sgdc, buses: leer ? await leer() : null });
     return false;
   } catch (e) {
     console.error('Falló Cuadra:', e.message);
@@ -488,11 +479,11 @@ async function cuadra(sgdc) {
   }
 }
 
-/// Cuadra en vivo: cada ≥ 10 min mira si hay cargas nuevas o terminadas en Dhemax y solo entonces corre.
+/// Cuadra en vivo: cada ≥ 15 min mira si hay cargas nuevas o terminadas en Dhemax y solo entonces corre.
 async function cuadraEnVivo(sgdc, estado) {
   try {
     const { cuadraSiCambio } = await import('./cuadra.mjs');
-    return await cuadraSiCambio(db, sgdc, estado);
+    return await cuadraSiCambio(db, sgdc, estado, { leerBuses: leerBuses() });
   } catch (e) {
     console.error('Falló Cuadra (en vivo):', e.message);
     if (!esRed(e)) await anotarError(e, 'robot SGDC').catch(() => {});
@@ -505,7 +496,7 @@ const esRed = (e) => /fetch failed|ECONN|ETIMEDOUT|ENOTFOUND|network|socket/i.te
 async function proponer(cargasSgdc = []) {
   try {
     const { proponerIncidencias } = await import('./propuestas.mjs');
-    await proponerIncidencias(db, cargasSgdc);
+    await proponerIncidencias(db, cargasSgdc, { leerBuses: leerBuses() });
     return false;
   } catch (e) {
     console.error('Fallaron las propuestas de incidencia:', e.message);
@@ -518,7 +509,7 @@ async function proponer(cargasSgdc = []) {
 async function corregirTaller() {
   try {
     const { autoCorregirTaller } = await import('./auto_correccion.mjs');
-    await autoCorregirTaller(db);
+    await autoCorregirTaller(db, { leerBuses: leerBuses() });
     return false;
   } catch (e) {
     console.error('Falló la corrección automática del taller:', e.message);
@@ -531,7 +522,7 @@ async function corregirTaller() {
 async function corregir(sgdc) {
   try {
     const { autoCorregir } = await import('./auto_correccion.mjs');
-    await autoCorregir(db, sgdc.cargas);
+    await autoCorregir(db, sgdc.cargas, { leerBuses: leerBuses() });
     return false;
   } catch (e) {
     console.error('Falló la corrección automática:', e.message);
@@ -544,7 +535,9 @@ async function corregir(sgdc) {
 async function cerrarSiFalta(sgdc) {
   try {
     const { cierreAutomatico } = await import('./cierre_automatico.mjs');
-    await cierreAutomatico(db, sgdc?.cargas ?? null, sgdc?.datos ?? null);
+    await cierreAutomatico(db, sgdc?.cargas ?? null, sgdc?.datos ?? null, { leerBuses: leerBuses() });
+    // El cierre escribe el semáforo (limpia): se deja que el listener lo traiga antes de que corrija o proponga.
+    await semaforoVivo?.asentar();
     return false;
   } catch (e) {
     console.error('Falló el cierre automático:', e.message);
@@ -645,6 +638,10 @@ async function atenderPedido(nombre) {
   }
 }
 
+/// Semáforo en memoria (solo dentro de `vigilar`; null en pasada única → cada módulo hace get() como siempre).
+let semaforoVivo = null;
+const leerBuses = () => (semaforoVivo ? () => semaforoVivo.docs() : null);
+
 async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
   const fin = Date.now() + minutos * 60000 * escala;
   // Las mismas 2 lecturas de siempre; de paso queda en memoria el historial de publicaciones.
@@ -667,6 +664,12 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
     ? await escucharPedidos(db, (nombre) => { atenderPedido(nombre); },
         { alError: (e, n) => console.warn(`No se pudo escuchar robot/${n}:`, e.message) })
     : () => {};
+  // Semáforo en memoria: 1 listener (48 lecturas + 1 por cambio) en vez de get() de los 48 buses en cada revisión.
+  try {
+    semaforoVivo = db ? iniciarSemaforoVivo(db) : null;
+  } catch (e) {
+    console.warn('No se pudo escuchar el semáforo (se lee con get()):', e.message);
+  }
   while (Date.now() < fin) {
     const t0 = Date.now();
     const h = horaChileAhora();
@@ -715,7 +718,7 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
         hizo.push('pasada de las :40 (SGDC y taller completos)');
       }
     }
-    // Cuadra con cada carga nueva o terminada de Dhemax (~5 min), como máximo cada 10 min; usa el último SGDC en memoria.
+    // Cuadra con cada carga nueva o terminada de Dhemax (~5 min), como máximo cada 15 min; usa el último SGDC en memoria.
     if (db && await cuadraEnVivo(sgdc, estadoCuadra)) hizo.push('Cuadra (cargas nuevas en Dhemax)');
     if (Date.now() - revisoEnVivo >= 4 * 60000 * escala) {
       revisoEnVivo = Date.now();
@@ -732,6 +735,11 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
     await new Promise((ok) => setTimeout(ok, Math.max(0, espera)));
   }
   cerrarPedidos();
+  if (semaforoVivo) {
+    semaforoVivo.detener();
+    console.log(lineaSemaforoVivo(semaforoVivo.estadisticas()));
+    semaforoVivo = null;
+  }
   console.log('Vigilancia terminada.');
   return fallo;
 }

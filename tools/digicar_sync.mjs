@@ -19,6 +19,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { recorteSeguro } from './log_seguro.mjs';
 import { Bitacora } from './bitacora.mjs';
+import { leerFlota } from './flota_ppus.mjs';
 import { evaluarGpsPegado, puedeAvisarPegado, textoAvisoPegado } from './gps_pegado.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
 
@@ -571,19 +572,6 @@ function describirCambios(antes, ahora, buses) {
   return l.length > 6 ? [...l.slice(0, 6), `y ${l.length - 6} más`] : l;
 }
 
-/// Las PPU del semáforo (guardadas un día en privado/flota para no leer los 48 buses cada vez).
-async function leerFlota(db) {
-  const ref = db.doc('privado/flota');
-  const g = await ref.get();
-  const edad = Date.now() - (g.data()?.fecha?.toMillis?.() ?? 0);
-  if (g.exists && Array.isArray(g.data().ppus) && edad < 24 * 3600 * 1000) return new Set(g.data().ppus);
-  const s = await db.collection('semaforoch').get();
-  const flota = new Set(s.docs.map((d) => ppuClave(d.data().ppu ?? d.id)));
-  const { Timestamp } = await import('firebase-admin/firestore');
-  await ref.set({ ppus: [...flota], fecha: Timestamp.now() });
-  return flota;
-}
-
 /**
  * digiCAR en vivo: lee cada [cada] s y escribe solo cuando hace falta (ver arriba).
  * @param escala solo para pruebas: acelera todos los tiempos.
@@ -812,8 +800,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
         : JSON.parse(readFileSync(llave ?? 'serviceAccount.json', 'utf8'));
       admin.initializeApp({ credential: admin.credential.cert(cred) });
       db = admin.firestore();
-      const s = await db.collection('semaforoch').get();
-      flota = new Set(s.docs.map((d) => ppuClave(d.data().ppu ?? d.id)));
+      flota = await leerFlota(db);
     }
     await sincronizarDigicar({ db: probar ? null : db, dbToken: db, probar, flota });
   })().catch((e) => {

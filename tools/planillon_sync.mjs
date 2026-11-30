@@ -26,6 +26,7 @@
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { leerFlota } from './flota_ppus.mjs';
 import readline from 'node:readline';
 import {
   CAMPO_SERVICIOS, SERVICIOS_I, SERVICIOS_R, SesionIcr, bloqueDeAhora, diaChile, esErrorDeRed, fechaIcr, minutoChile,
@@ -283,8 +284,7 @@ export async function correrPlanillon({
   }
   let flota;
   if (db) {
-    const s = await db.collection('semaforoch').get();
-    flota = new Set(s.docs.map((d) => ppuLimpia(d.data().ppu ?? d.id)).filter(Boolean));
+    flota = await leerFlota(db); // privado/flota (1 lectura al día), no los 48 buses en cada corrida
     console.log(`Planillón: ${flota.size} buses del semáforo.`);
   } else {
     flota = null; // --probar sin Firestore: muestra todas las PPU

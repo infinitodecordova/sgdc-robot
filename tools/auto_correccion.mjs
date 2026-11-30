@@ -4,6 +4,7 @@
 // Corrige lo mismo que el botón "Corregir con SGDC": % inicial y final, pistola y jornada.
 
 import { PISTOLAS } from './dhemax_cruce.mjs'; // una sola lista de las 26 pistolas
+import { docsSemaforo } from './semaforo_vivo.mjs';
 
 const TOLERANCIA = 2; // puntos de %
 
@@ -215,7 +216,10 @@ export function cambiosSgdc(b, cargasBus) {
 }
 
 /// Corrige el semáforo con las cargas del SGDC del turno en curso.
-export async function autoCorregir(db, cargas) {
+/// [leerBuses] (opcional): los docs del semáforo en memoria del vigilante; sin él, get() de la colección.
+/// Las escrituras son batch.update de campos puntuales calculados contra esos docs (la misma ventana de carrera que
+/// tenía el get(): el listener va ~1 s detrás del servidor); no hay transacción.
+export async function autoCorregir(db, cargas, { leerBuses = null } = {}) {
   const cfg = (await db.doc('config/autoSgdc').get()).data() ?? {};
   if (!cfg.activo) {
     console.log('Corrección automática: apagada.');
@@ -267,7 +271,7 @@ export async function autoCorregir(db, cargas) {
   if (antiguas) console.log(`Corrección automática: ${antiguas} cargas son de antes del cierre de turno, no se tocan.`);
 
   const { FieldValue } = await import('firebase-admin/firestore');
-  const buses = await db.collection('semaforoch').get();
+  const buses = { docs: await docsSemaforo(db, leerBuses) };
   // Errores de reserva anotados: la carga a nombre de otra patente es de este bus.
   for (const m of reasignarReservas(buses.docs.map((d) => ({ id: d.id, ...d.data() })), porPpu)) {
     console.log(`Corrección automática: error de reserva ${m}.`);
@@ -363,7 +367,8 @@ export function estadoTaller(t, ahora = new Date()) {
 }
 
 /// Corrige la jornada PT del semáforo con el reporte de taller (si el admin la dejó activada en config/autoTaller).
-export async function autoCorregirTaller(db) {
+/// [leerBuses]: ver autoCorregir.
+export async function autoCorregirTaller(db, { leerBuses = null } = {}) {
   const cfg = (await db.doc('config/autoTaller').get()).data() ?? {};
   if (!cfg.activo) {
     console.log('Corrección automática del taller: apagada.');
@@ -394,7 +399,7 @@ export async function autoCorregirTaller(db) {
   const enTaller = taller.enTaller;
 
   const { FieldValue } = await import('firebase-admin/firestore');
-  const buses = await db.collection('semaforoch').get();
+  const buses = { docs: await docsSemaforo(db, leerBuses) };
   const batch = db.batch();
   const resumen = [];
   for (const d of buses.docs) {

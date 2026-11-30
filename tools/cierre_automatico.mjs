@@ -21,6 +21,7 @@ import {
   chile, cambiosSgdc, cambiosJornada, condicionDe, condicionPorTaller, estadoTaller, ptDePersona, jornadaDe, reasignarReservas, ultimoCierre, turnoManual, ETIQUETAS, fmt, yaCerrado,
 } from './auto_correccion.mjs';
 import { calzaFinal, cargasDhemaxEntre, emparejar, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga, finalDudoso } from './dhemax_cruce.mjs';
+import { docsSemaforo } from './semaforo_vivo.mjs';
 
 const PERSISTENTES = new Set(['PT', 'AV', 'FS', 'PIEA', 'TSC']);
 // El Power BI se actualiza ~:27/:32. Para cerrar, sus datos tienen que llegar al menos hasta
@@ -105,8 +106,10 @@ async function avisar(db, id, mensaje) {
  * @param db Firestore
  * @param cargas cargas del SGDC de esta pasada (o null si el SGDC falló)
  * @param datosSgdc Date de los datos del Power BI del SGDC (o null)
+ * @param leerBuses (opcional) docs del semáforo en memoria del vigilante; sin él, get(). El candado `confirmarCierre`
+ *   sigue leyendo `yaCerrado` en Firestore justo antes del commit, así que no depende de la memoria.
  */
-export async function cierreAutomatico(db, cargas, datosSgdc) {
+export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null } = {}) {
   const cfg = (await db.doc('config/cierreAuto').get()).data() ?? {};
   if (cfg.activo === false) {
     console.log('Cierre automático: apagado.');
@@ -198,7 +201,7 @@ export async function cierreAutomatico(db, cargas, datosSgdc) {
     paraCorregir.get(c.ppu).push(c);
   }
 
-  const docs = (await db.collection('semaforoch').get()).docs;
+  const docs = await docsSemaforo(db, leerBuses);
   // Errores de reserva anotados: la carga a nombre de otra patente es del bus que la anotó.
   const conReserva = docs.map((d) => ({ id: d.id, ...d.data() }));
   reasignarReservas(conReserva, delTurno);
