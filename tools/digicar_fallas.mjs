@@ -20,13 +20,25 @@ const ms = (d) => (d instanceof Date ? d.getTime() : d?.toMillis ? d.toMillis() 
 
 /// Tipo de falla de un bus o null si está bien. `fila` = lo que digiCAR devolvió ({soc, socTs, lat, posTs}) o null si
 /// el bus no vino. Un bus estacionado (posición vieja pero SoC al día, sin GPS pegado) no es falla.
-export function clasificarFalla(fila, { ahoraMs, gpsPegado = false, odoPegado = false }) {
+/// Datos extra (30-11): `posInvalida` (PositionValid false reciente), `encendido`, `geoTerminal` (digiCAR lo ve dentro de
+/// la geocerca del terminal) y `actividadMs` (lastActivityTime). Un bus apagado en el terminal no es falla si su última
+/// actividad es reciente o está en la geocerca.
+export function clasificarFalla(fila, { ahoraMs, gpsPegado = false, odoPegado = false, posInvalida = false, encendido = null,
+  geoTerminal = false, actividadMs = null }) {
   const socMs = ms(fila?.socTs);
   const posMs = ms(fila?.posTs);
   const socOk = fila?.soc != null && fila.soc > 0 && socMs != null && ahoraMs - socMs <= SIN_DATOS_MS;
   const posOk = fila?.lat != null && posMs != null && ahoraMs - posMs <= SIN_DATOS_MS;
-  if (!socOk && !posOk) return 'SIN_DATOS';
+  if (!socOk && !posOk) {
+    const activo = actividadMs != null && ahoraMs - actividadMs <= SIN_DATOS_MS;
+    return activo || geoTerminal ? null : 'SIN_DATOS';
+  }
   if (gpsPegado) return 'GPS_PEGADO';
+  if (posInvalida) {
+    // Apagado dentro de la geocerca del terminal: sin fix de GPS es normal. Encendido (anda con la posición mala) = pegado.
+    if (encendido !== true && geoTerminal) return null;
+    return encendido === true ? 'GPS_PEGADO' : 'SIN_GPS';
+  }
   if (!socOk) return 'SIN_SOC';
   if (fila.lat == null || posMs == null) return 'SIN_GPS';
   if (odoPegado) return 'ODOMETRO_PEGADO';
@@ -40,7 +52,8 @@ export function fallasActuales({ flota, filas, buses = {}, taller = new Set(), e
   for (const ppu of flota) {
     const fila = filas.get(ppu) ?? null;
     const tipo = clasificarFalla(fila, { ahoraMs, gpsPegado: buses[ppu]?.gpsPegado === true,
-      odoPegado: buses[ppu]?.odoPegado === true });
+      odoPegado: buses[ppu]?.odoPegado === true, posInvalida: fila?.posInvalida === true, encendido: fila?.encendido ?? null,
+      geoTerminal: buses[ppu]?.geoTerminal === true, actividadMs: fila?.actividadMs ?? null });
     if (!tipo) continue;
     const socMs = ms(fila?.socTs);
     const posMs = ms(fila?.posTs);

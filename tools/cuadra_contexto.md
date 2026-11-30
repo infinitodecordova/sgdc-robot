@@ -26,6 +26,22 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
   y 100 al recién conectar.
 - **digiCAR**: GPS y batería de cada bus; dice si el bus estaba en el terminal.
 - **Planillón ICR**: programa de salidas de buses.
+- **¿Alcanza para la vuelta?**: antes de la salida, Cuadra mira si el bus volvería con **al menos 20 % de batería de
+  reserva**. Gasto de la vuelta = lo que gastaron 9 de cada 10 vueltas medidas de ese recorrido y franja (si hay 8 o más); si
+  no, km de la vuelta (F10 29,6 km, F13 36,4 km) × consumo del bus (kWh/km en vivo) ÷ capacidad de la batería
+  (~350 kWh) + 10 % de margen. Si el SoC no cubre ese gasto más la reserva, avisa "no alcanza la vuelta F13 de las 16:40
+  (necesita ~37 %)": hay que conectarlo (o dejarlo cargando) aunque ya haya cargado en el turno, porque salir sin
+  alcanzar es un riesgo de servicio. No avisa si el bus está en taller, fuera del terminal o con datos viejos.
+- **SoH digiCAR**: salud de la batería que mide el propio bus (88,4 %), se ve en la ficha del bus junto al SoH anotado a
+  mano y al del SGDC. Se guarda cada hora.
+- **Batería (aviso)**: digiCAR informa la temperatura de las celdas y el voltaje de cada una. Cuadra avisa si una celda
+  pasa de 45 °C ("batería a 47 °C mientras carga") o si hay más de 0,05 V entre la celda mayor y la menor ("celdas
+  desparejas"). Son umbrales de partida, se van a ajustar con la experiencia. Solo con datos de hace menos de 30 min.
+- **Pastillas de freno**: digiCAR informa el % de vida de cada pastilla. En "Buses sin datos de digiCAR" hay una lista
+  con los buses que tienen alguna bajo 25 %, de la más gastada a la menos, para mandarlos al taller.
+- **Encendido y geocerca**: digiCAR también dice si el bus va encendido y si está dentro de la geocerca del terminal.
+  Con "posición no válida" (GPS malo) se confía en la geocerca para saber si está en el terminal. Un bus apagado en el
+  terminal sin datos recientes no es una falla de digiCAR si su equipo habló hace menos de 30 min.
 - **Taller (PT)**: bus que mantenimiento tiene no operativo. Mantenimiento publica el reporte "Estado buses taller" en un
   Power BI que el robot trae cerca de las :30 de cada hora. Un robot (corrección automática del taller, si el admin la
   dejó encendida) marca PT a los que aparecen en el reporte y se lo quita a los que salen; un PT puesto a mano por una

@@ -22,6 +22,9 @@ import { Bitacora } from './bitacora.mjs';
 import { leerFlota } from './flota_ppus.mjs';
 import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelDia } from './digicar_fallas.mjs';
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
+import {
+  CLAVES_SERIE, CLAVES_ATRIBUTO, leerExtra, ubicarEnTerminal, aprenderGeocerca, kmRutas, campoBateria, saludDeBus, SeguimientoSalud,
+} from './digicar_datos.mjs';
 import { evaluarGpsPegado, puedeAvisarPegado, textoAvisoPegado } from './gps_pegado.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
 
@@ -49,7 +52,6 @@ function metros(a, b) {
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 
-const RADIO_TERMINAL = 350; // metros desde el centro del terminal
 
 /// Lugares fijos donde puede estar un bus. tipo 'taller': todo bus ahí está en taller.
 /// Se pueden agregar más en Firestore (config/lugares → lista: [{nombre, lat, lng, radio, tipo}]).
@@ -215,8 +217,10 @@ async function obtenerToken(db) {
 
 /// Todos los buses que el usuario ve en digiCAR, con su nombre y último SoC.
 /// Con [ids] pide solo esos equipos (mucho más liviano: 48 en vez de ~658).
+let extraOk = true; // si digiCAR rechaza las claves extra (400), se vuelve a las 4 de siempre
 async function consultarDigicar(token, ids = null) {
   const filas = [];
+  const ahoraMs = Date.now();
   for (let page = 0; page < 20; page++) {
     const r = await fetch(`${BASE}/api/entitiesQuery/find`, {
       method: 'POST',
@@ -243,9 +247,17 @@ async function consultarDigicar(token, ids = null) {
           { type: 'TIME_SERIES', key: 'DigicarOdometer' },
           { type: 'TIME_SERIES', key: 'PositionLatitude' },
           { type: 'TIME_SERIES', key: 'PositionLongitude' },
+          // Datos extra en la MISMA consulta (sin llamadas por bus): ver digicar_datos.mjs.
+          ...(extraOk ? CLAVES_SERIE.map((key) => ({ type: 'TIME_SERIES', key })) : []),
+          ...(extraOk ? CLAVES_ATRIBUTO.map((key) => ({ type: 'SERVER_ATTRIBUTE', key })) : []),
         ],
       }),
     });
+    if (r.status === 400 && extraOk) {
+      extraOk = false;
+      console.warn('digiCAR: rechazó las claves extra (400); sigo solo con SoC, odómetro y posición.');
+      return consultarDigicar(token, ids);
+    }
     if (r.status === 401) {
       throw Object.assign(new Error('digiCAR respondió 401: el token de digiCAR venció o lo anularon'), { status: 401 });
     }
@@ -269,6 +281,7 @@ async function consultarDigicar(token, ids = null) {
         lat: coord(t.PositionLatitude?.value),
         lng: coord(t.PositionLongitude?.value),
         posTs: t.PositionLatitude?.ts ? new Date(Number(t.PositionLatitude.ts)) : null,
+        ...leerExtra(t, d.latest?.SERVER_ATTRIBUTE ?? {}, ahoraMs),
       });
     }
     if (!j.hasNext) break;
@@ -341,6 +354,14 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
   // Centro del terminal: se recalcula cuando hay hartos buses juntos; si no, se usa el guardado.
   let terminal = buscarTerminal(mios);
   if (!terminal) terminal = anterior.terminal ?? null;
+  // Nombre de la geocerca del terminal, aprendido de los buses que digiCAR ve dentro de ella estando en el terminal.
+  const geocercaTerminal = aprenderGeocerca(
+    mios.map((f) => ({
+      geoDentro: f.geoDentro, geoNombre: f.geoNombre, geoTs: f.geoTs,
+      dist: terminal && f.lat != null && f.lng != null && !f.posInvalida ? metros(terminal, f) : null,
+    })),
+    anterior.geocercaTerminal ?? null, ahoraMs,
+  );
   const buses = {};
   // Tiempos de viaje aprendidos de cada lugar al terminal: { 'Cabezal Juanita': { min, n } }.
   const viajes = structuredClone(anterior.viajes ?? {});
@@ -352,15 +373,22 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
     if (gp.pegado && puedeAvisarPegado(avisosPegado, f.ppu, ahoraMs)) {
       log(textoAvisoPegado(f.ppu, ahoraMs - f.posTs.getTime(), gp.km));
     }
-    const tienePos = f.lat != null && f.lng != null && !gp.pegado;
+    // Posición no confiable: GPS pegado (el odómetro sube) o PositionValid false reciente.
+    const noConfiable = gp.pegado || f.posInvalida === true;
+    const tienePos = f.lat != null && f.lng != null && !noConfiable;
     const dist = terminal && tienePos ? Math.round(metros(terminal, f)) : null;
-    const lugar = gp.pegado ? null : lugarDe(f, lugares, dist != null && dist <= 800);
+    const distPos = terminal && f.lat != null && f.lng != null ? Math.round(metros(terminal, f)) : null;
+    // ¿En el terminal? Posición confiable manda; si no, la geocerca fresca de digiCAR (ver ubicarEnTerminal).
+    const ub = ubicarEnTerminal({
+      dist, distPos, noConfiable, geo: { dentro: f.geoDentro, nombre: f.geoNombre, ts: f.geoTs }, geocercaTerminal, ahoraMs,
+    });
+    const enTerminal = ub.enTerminal;
+    const lugar = noConfiable ? null : lugarDe(f, lugares, dist != null && dist <= 800);
     // Odómetro pegado (el bus anda y el odómetro no sube) y odómetro de la primera lectura del día (km de hoy).
     const prev = anterior.buses?.[f.ppu];
     const enRuta = tienePos && dist > RADIO_CERCA && !lugar;
     const od = evaluarOdometro({
-      odometro: f.odometro, soc: f.soc, lat: f.lat, lng: f.lng, enTerminal: dist == null ? null : dist <= RADIO_TERMINAL,
-      enRuta, anterior: prev, ahoraMs,
+      odometro: f.odometro, soc: f.soc, lat: f.lat, lng: f.lng, enTerminal, enRuta, anterior: prev, ahoraMs,
     });
     const tsOd = (v) => (v == null ? null : Timestamp.fromDate(new Date(v)));
     buses[f.ppu] = {
@@ -385,11 +413,23 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
         if (dist == null || antes == null || Math.abs(dist - antes) < 50) return anterior.buses?.[f.ppu]?.tendencia ?? 0;
         return dist < antes ? -1 : 1;
       })(),
-      enTerminal: dist == null ? null : dist <= RADIO_TERMINAL,
+      enTerminal,
+      // Datos extra de digiCAR: encendido, posición inválida, geocerca, consumo, km del día y batería.
+      encendido: f.encendido ?? null,
+      estadoVehiculo: f.estadoVehiculo ?? null,
+      posInvalida: f.posInvalida === true,
+      geoTerminal: ub.fuente === 'geocerca' ? ub.enTerminal === true : f.geoDentro === true && !!geocercaTerminal && f.geoNombre === geocercaTerminal,
+      consumoKm: f.consumoKm ?? null,
+      kmHoy: f.kmHoy ?? null,
+      actividad: f.actividadMs != null ? Timestamp.fromDate(new Date(f.actividadMs)) : null,
+      bat: (() => {
+        const c = campoBateria(f, ahoraMs);
+        return c ? { ...c, fecha: Timestamp.fromDate(new Date(c.fecha)) } : null;
+      })(),
       // Última salida del terminal: hora y SoC con que se fue (para avisar si salió a ruta con poca carga).
       salida: (() => {
         const a = anterior.buses?.[f.ppu];
-        const ahoraDentro = dist == null ? null : dist <= RADIO_TERMINAL;
+        const ahoraDentro = enTerminal;
         if (a?.enTerminal === true && ahoraDentro === false) {
           // El SoC solo sirve si el dato del digiCAR es reciente (el bus pudo haber cargado después).
           const socTs = f.socTs ?? a.fecha?.toDate?.() ?? null;
@@ -401,11 +441,11 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
         return f0 && Date.now() - f0 < 6 * 3600 * 1000 ? previa : null;
       })(),
       // Con GPS pegado no se mide ningún viaje ni se anota salida de lugar: queda sin lugar.
-      ...(gp.pegado
+      ...(noConfiable
         ? { aqui: null, aquiDesde: null, salioDe: null }
-        : permanencia(anterior.buses?.[f.ppu], lugar, dist == null ? null : dist <= RADIO_TERMINAL, f, Timestamp, viajes)),
+        : permanencia(anterior.buses?.[f.ppu], lugar, enTerminal, f, Timestamp, viajes)),
       // En qué recorrido y sentido va, y cuántos km le faltan (solo en ruta: ni en el terminal ni en un lugar fijo).
-      recorrido: gp.pegado || (dist != null && dist <= RADIO_TERMINAL) || (lugar && !lugar.cerca)
+      recorrido: noConfiable || enTerminal === true || (lugar && !lugar.cerca)
         ? null
         : ubicarEnRuta(rutas, f, anterior.buses?.[f.ppu], anterior.buses?.[f.ppu]?.recorrido),
       lugar: lugar?.nombre ?? null,
@@ -431,7 +471,7 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
       ? { ruta: r.ruta, sentido: r.sentido ?? null, hasta: Timestamp.now() }
       : ant?.hasta?.toMillis?.() > Date.now() - 12 * 3600 * 1000 ? ant : null;
   }
-  return { buses, terminal, viajes };
+  return { buses, terminal, viajes, geocercaTerminal };
 }
 
 export async function sincronizarDigicar({ db, dbToken = null, probar = false, flota = null }) {
@@ -483,9 +523,11 @@ export async function sincronizarDigicar({ db, dbToken = null, probar = false, f
   const anterior = (await refFlota.get()).data() ?? {};
   const lugares = await leerLugares(db);
   const rutas = await leerRutas(db, FieldValue);
-  const { buses, terminal, viajes } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
+  const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
   const n = Object.keys(buses).length;
-  batch.set(refFlota, { buses, terminal, viajes, actualizado: FieldValue.serverTimestamp() });
+  batch.set(refFlota, {
+    buses, terminal, viajes, geocercaTerminal, rutasKm: kmRutas(rutas), actualizado: FieldValue.serverTimestamp(),
+  });
   if (terminal) {
     const dentro = Object.values(buses).filter((b) => b.enTerminal).length;
     console.log(`digiCAR: ${dentro} buses en el terminal y ${n - dentro} fuera ` +
@@ -633,6 +675,8 @@ export async function correrDigicarEnVivo({
   const fallas = await iniciarFallas(db);
   // Vueltas (digicar/vueltas): 1 lectura por corrida; se escribe al cerrar vueltas (agrupado, máx. 1 cada 5 min).
   const vueltas = await iniciarVueltas(db);
+  // Salud de la batería y pastillas (digicar/salud): 1 lectura por corrida; se escribe como mucho 1 vez por hora.
+  const salud = await iniciarSalud(db);
   let pasadaAnteriorMs = ms(guardado.actualizado) ?? 0; // hora de la pasada de `anterior` (para no medir con datos viejos)
 
   while (true) {
@@ -693,13 +737,14 @@ export async function correrDigicarEnVivo({
       }
 
       const previos = Date.now() - pasadaAnteriorMs <= 15 * 60 * 1000 ? anterior.buses : {};
-      const { buses, terminal, viajes } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
-      anterior = { buses, terminal, viajes };
+      const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
+      anterior = { buses, terminal, viajes, geocercaTerminal };
       const ahoraMs = Date.now();
       pasadaAnteriorMs = ahoraMs;
       await pasadaVueltas({ db, vueltas, buses, previos, ahoraMs, FieldValue }); // nunca lanza
       await bitacora.registrar(buses, ahoraMs); // nunca lanza
       await pasadaFallas({ db, fallas, flota, mios, buses, ahoraMs, FieldValue }); // nunca lanza
+      await pasadaSalud({ db, salud, mios, ahoraMs, FieldValue }); // nunca lanza
       const fImp = firmaImportante(buses);
       const fMen = firmaMenor(buses);
       const cambioImp = JSON.stringify(fImp) !== JSON.stringify(firmaImpEscrita);
@@ -716,7 +761,9 @@ export async function correrDigicarEnVivo({
       const dentro = Object.values(buses).filter((b) => b.enTerminal).length;
       const resumen = `${mios.length} buses, ${dentro} en terminal · consulta ${demora} ms`;
       if (motivo) {
-        await refFlota.set({ buses, terminal, viajes, actualizado: FieldValue.serverTimestamp() });
+        await refFlota.set({
+          buses, terminal, viajes, geocercaTerminal, rutasKm: kmRutas(rutas), actualizado: FieldValue.serverTimestamp(),
+        });
         escrituras++;
         ultimaEscritura = ahoraMs;
         firmaImpEscrita = fImp;
@@ -774,6 +821,36 @@ async function iniciarFallas(db) {
   } catch (e) {
     console.warn('digiCAR: no se pudo leer el registro de fallas:', e.message);
     return null;
+  }
+}
+
+/// Salud (digicar/salud): lee el documento una vez por corrida para no repetir la escritura de la hora.
+async function iniciarSalud(db) {
+  try {
+    const doc = (await db.doc('digicar/salud').get()).data() ?? null;
+    return new SeguimientoSalud({ doc, ultimaEscrituraMs: ms(doc?.act) ?? 0 });
+  } catch (e) {
+    console.warn('digiCAR: no se pudo leer digicar/salud:', e.message);
+    return null;
+  }
+}
+
+/// Una pasada de salud: junta SoH, celdas y pastillas de cada bus. Nunca rompe la sincronización.
+async function pasadaSalud({ db, salud, mios, ahoraMs, FieldValue }) {
+  if (!salud) return;
+  try {
+    const buses = {};
+    for (const f of mios) {
+      const s = saludDeBus(f);
+      if (s) buses[f.ppu] = { ...s, act: f.actividadMs ?? null };
+    }
+    const r = salud.evaluar(buses, ahoraMs);
+    if (r.escribir) {
+      await db.doc('digicar/salud').set({ ...r.doc, act: FieldValue.serverTimestamp() });
+      console.log(`digiCAR: salud de ${Object.keys(buses).length} buses guardada (1 por hora).`);
+    }
+  } catch (e) {
+    console.warn('digiCAR: falló el registro de salud:', e.message);
   }
 }
 
