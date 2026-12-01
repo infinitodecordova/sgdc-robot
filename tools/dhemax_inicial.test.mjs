@@ -103,7 +103,7 @@ test('siConfiable: registrada con 12 min de atraso sí, con 13 no', () => {
 });
 
 // db simulada: anota qué colecciones se tocaron después de las reglas.
-function dbFalsa({ cerrados = [] } = {}) {
+function dbFalsa({ cerrados = [], app = {} } = {}) {
   const tocadas = [];
   const cadena = (docs) => {
     const q = { where: () => q, orderBy: () => q, limit: () => q, get: async () => ({ docs, empty: !docs.length }) };
@@ -111,7 +111,7 @@ function dbFalsa({ cerrados = [] } = {}) {
   };
   return {
     tocadas,
-    doc: (p) => ({ get: async () => ({ data: () => (p === 'config/autoSgdc' ? { activo: true, modo: 'siempre' } : {}) }) }),
+    doc: (p) => ({ get: async () => ({ data: () => (p === 'config/autoSgdc' ? { activo: true, modo: 'siempre' } : p === 'config/app' ? app : {}) }) }),
     collection: (n) => {
       tocadas.push(n);
       return cadena(n === 'turnos' ? cerrados : []);
@@ -138,5 +138,30 @@ test('corregirInicialDhemax: a las 07:35 espera al cierre del nocturno', async (
   const ahora = new Date(t(7, 35));
   const db = dbFalsa();
   await corregirInicialDhemax(db, [nuevaCarga(ahora.getTime())], {}, ahora);
+  assert.ok(!db.tocadas.includes('semaforoch'));
+});
+
+const appManual = (turno, desdeMs) => ({
+  turnosManuales: true, turnoActual: { abierto: true, turno, dia: '2026-11-25', desde: { toMillis: () => desdeMs } },
+});
+
+test('corregirInicialDhemax (turnos manuales): PM iniciado 19:30, carga 19:45 se revisa en el PM', async () => {
+  const ahora = new Date(t(19, 50));
+  const db = dbFalsa({ app: appManual('PM', t(19, 30)) });
+  await corregirInicialDhemax(db, [carga('B9-L', t(19, 45), 40, t(19, 49), t(19, 48))], {}, ahora);
+  assert.ok(db.tocadas.includes('semaforoch'));
+});
+
+test('corregirInicialDhemax (turnos manuales): AM abierto a las 20:20, carga 20:10 se revisa en el AM', async () => {
+  const ahora = new Date(t(20, 20));
+  const db = dbFalsa({ app: appManual('AM', t(7, 40)) });
+  await corregirInicialDhemax(db, [carga('B9-L', t(20, 10), 40, t(20, 19), t(20, 14))], {}, ahora);
+  assert.ok(db.tocadas.includes('semaforoch'));
+});
+
+test('corregirInicialDhemax (turnos manuales): carga de antes de iniciar el turno no se toca', async () => {
+  const ahora = new Date(t(19, 50));
+  const db = dbFalsa({ app: appManual('PM', t(19, 30)) });
+  await corregirInicialDhemax(db, [carga('B9-L', t(19, 20), 40, t(19, 49), t(19, 24))], {}, ahora);
   assert.ok(!db.tocadas.includes('semaforoch'));
 });

@@ -13,7 +13,7 @@
 // Lecturas: solo cuando hay cargas nuevas (~50 por turno): las reglas (~4) + 1 por pistola + el historial del bus.
 
 import {
-  ETIQUETAS, adminEnTurno, fmt, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, ultimoCierre, yaCerrado,
+  ETIQUETAS, adminEnTurno, fmt, perteneceAlTurno, turnoACorregir, turnoAnteriorEnEspera, turnoManual, ultimoCierre, yaCerrado,
 } from './auto_correccion.mjs';
 
 const TOLERANCIA = 2; // puntos de %
@@ -86,7 +86,7 @@ export async function corregirInicialDhemax(db, nuevas, cargas, ahora = new Date
 
   const { FieldValue } = await import('firebase-admin/firestore');
   for (const carga of lista) {
-    if (turnoDe(new Date(carga.ini)) !== turno) continue;
+    if (!perteneceAlTurno(carga.ini, { turno, manual: manual.manual, desdeMs: manual.desdeMs })) continue;
     const s = await db.collection('semaforoch').where('coordenada', '==', carga.p).get();
     if (s.empty) {
       console.log(`   % inicial Dhemax ${carga.p} (${carga.si} %): ningún bus anotado en esa pistola.`);

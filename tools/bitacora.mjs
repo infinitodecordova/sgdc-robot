@@ -25,7 +25,10 @@
 //
 // Lectura (fase 3): leerBitacora(db, turno), patioParaEmparejar(patio), enTerminal(digicar, ppu, t).
 
-import { turnoDe } from './auto_correccion.mjs';
+import { turnoDe, turnoManual } from './auto_correccion.mjs';
+
+// Cada cuánto se vuelve a leer config/app para saber el turno iniciado a mano (1 lectura de un solo documento).
+const REVISAR_MANUAL_MS = 5 * 60 * 1000;
 
 export const BITACORA_VERSION = 1;
 export const FLUSH_MS = 5 * 60 * 1000;
@@ -138,6 +141,22 @@ export class Bitacora {
     this.fallo = false; // ya se anotó un error en esta corrida
     this.lleno = false;
     this.escrituras = 0;
+    this.manualClave = null; // clave del turno iniciado a mano (null = por hora)
+    this.manualLeido = -Infinity;
+  }
+
+  /// Clave del turno para [ahoraMs]: con turnos manuales y uno abierto, el iniciado (01-12: así Cuadra ve las lecturas
+  /// de un AM abierto pasadas las 20:00 o de un PM iniciado antes de las 20:00); si no, por hora. Lee config/app
+  /// 1 vez cada 5 min; si falla la lectura, usa lo último conocido.
+  async #clave(ahoraMs) {
+    if (this.db && ahoraMs - this.manualLeido >= REVISAR_MANUAL_MS) {
+      this.manualLeido = ahoraMs;
+      try {
+        const m = await turnoManual(this.db);
+        this.manualClave = m.manual && m.turno ? `${m.dia}_${m.turno}` : null;
+      } catch { /* se queda con lo último */ }
+    }
+    return this.manualClave ?? turnoDe(new Date(ahoraMs));
   }
 
   vacio(turno) {
@@ -146,7 +165,7 @@ export class Bitacora {
 
   /// Lee 1 vez el documento del turno actual para seguir acumulando.
   async iniciar(ahoraMs = Date.now()) {
-    this.turno = turnoDe(new Date(ahoraMs));
+    this.turno = await this.#clave(ahoraMs);
     this.est = this.vacio(this.turno);
     if (!this.db) return;
     try {
@@ -161,7 +180,7 @@ export class Bitacora {
   async registrar(datos, ahoraMs = Date.now()) {
     try {
       if (!this.est) await this.iniciar(ahoraMs);
-      const turno = turnoDe(new Date(ahoraMs));
+      const turno = await this.#clave(ahoraMs);
       if (turno !== this.turno) { // cambio de turno: escribe lo pendiente y parte uno nuevo
         await this.flush(ahoraMs, true);
         this.turno = turno;

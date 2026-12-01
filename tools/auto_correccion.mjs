@@ -170,7 +170,47 @@ export async function turnoManual(db) {
   if (app.turnosManuales !== true) return { manual: false };
   const t = app.turnoActual;
   if (!t?.abierto) return { manual: true };
-  return { manual: true, turno: t.turno === 'PM' ? 'PM' : 'AM', dia: String(t.dia ?? '').replace(/-/g, '') };
+  const desde = t.desde?.toMillis?.() ?? (t.desde instanceof Date ? t.desde.getTime() : null);
+  return { manual: true, turno: t.turno === 'PM' ? 'PM' : 'AM', dia: String(t.dia ?? '').replace(/-/g, ''), desdeMs: desde };
+}
+
+/// Inicio (ms) de la ventana de un turno 'AAAAMMDD_AM|PM': 07:30 el diurno, 20:00 el nocturno (hora de Chile).
+export function inicioVentanaMs(turno) {
+  const [dia, t] = String(turno).split('_');
+  const [y, m, d] = [Number(dia.slice(0, 4)), Number(dia.slice(4, 6)), Number(dia.slice(6, 8))];
+  const [h, min] = t === 'PM' ? [20, 0] : [7, 30];
+  for (const off of [3, 4]) { // Chile es UTC-3 (verano) o UTC-4
+    const c = Date.UTC(y, m - 1, d, h + off, min);
+    const x = chile(new Date(c));
+    if (x.dia === dia && x.hm === h * 100 + min) return c;
+  }
+  return Date.UTC(y, m - 1, d, h + 4, min);
+}
+
+/// ¿Una carga que empezó en [inicioMs] pertenece al turno que se corrige? Única regla para los robots que escriben.
+/// Turnos por hora: la ventana horaria (turnoDe). Turnos manuales con uno abierto (01-12): vale toda carga desde el inicio
+/// real del turno ([desdeMs], o el inicio de su ventana) y sin tope: si nadie lo cerró siguen siendo suyas (AM abierto
+/// pasadas las 20:00) y un PM iniciado antes de las 20:00 se lleva las cargas de antes. Nunca vale una carga que empezó
+/// en o antes del último cierre/limpieza ([cierreMs]: lo cerrado no se reescribe).
+export function perteneceAlTurno(inicioMs, { turno, manual = false, desdeMs = null, cierreMs = null }) {
+  if (inicioMs == null || !turno) return false;
+  if (cierreMs != null && inicioMs <= cierreMs) return false;
+  if (!manual) return turnoDe(new Date(inicioMs)) === turno;
+  return inicioMs >= inicioRealMs(turno, desdeMs);
+}
+
+/// Inicio real de un turno manual: lo más temprano entre cuando lo iniciaron y el inicio de su ventana (del día del
+/// turno, no el de hoy). Un AM iniciado tarde sigue llevándose las cargas desde las 07:30; un PM iniciado antes
+/// de las 20:00 también las de antes.
+export function inicioRealMs(turno, desdeMs = null) {
+  const v = inicioVentanaMs(turno);
+  return desdeMs == null ? v : Math.min(desdeMs, v);
+}
+
+/// Ventana [desde, hasta] (Date) del turno manual abierto: desde su inicio real hasta [ahora], sin tope en el fin
+/// de la ventana por hora (el turno sigue abierto). [m] = resultado de turnoManual con turno.
+export function ventanaManual(m, ahora) {
+  return [new Date(inicioRealMs(`${m.dia}_${m.turno}`, m.desdeMs)), ahora];
 }
 
 /// Clave 'AAAAMMDD_AM' del turno que se corrige ahora: el iniciado, o el que toca por la hora.
@@ -259,7 +299,7 @@ export async function autoCorregir(db, cargas, { leerBuses = null } = {}) {
   let antiguas = 0;
   for (const c of cargas) {
     const f = c.inicio ?? c.reserva;
-    if (!f || turnoDe(f) !== turno) continue;
+    if (!f || !perteneceAlTurno(new Date(f).getTime(), { turno, manual: manual.manual, desdeMs: manual.desdeMs })) continue;
     if (cierre && f <= cierre) {
       antiguas++;
       continue;

@@ -34,7 +34,7 @@ import { fileURLToPath } from 'node:url';
 import { enTerminal, leerBitacora, patioParaEmparejar } from './bitacora.mjs';
 import { cercaDePistola, ubicarGps } from './pistola_gps.mjs';
 import { calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
-import { chile, condicionDe, corteDeCierres, estadoTaller, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
+import { chile, condicionDe, ventanaManual, corteDeCierres, estadoTaller, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
 import { turnoAnterior, ventana } from './cierre_automatico.mjs';
 import { metaYMargen } from './propuestas.mjs';
 import { claveIA, esNuevo, explicar as explicarIA, explicarSemana } from './cuadra_ia.mjs';
@@ -634,7 +634,9 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
     }
   }
   memo.ult = now;
-  const [desde, hasta] = ventana(t, dia);
+  // Turnos manuales con turno abierto: desde su inicio real hasta ahora, sin tope en el fin de la ventana por hora.
+  let [desde, hasta] = ventana(t, dia);
+  if (manual.manual) [desde, hasta] = ventanaManual(manual, ahora);
   const cargas = await cargasDhemax(desde, new Date(Math.min(now, hasta.getTime())));
   if (!cargas.length) return console.log('Cuadra: Dhemax sin cargas en el turno (sin datos); no se juzga.');
   await marcar(cargas, now);
@@ -965,9 +967,12 @@ export async function cuadraSiCambio(db, sgdc, estado, { ahora = new Date(), cad
   const { cargasDhemax = cargasDhemaxEntre, marcar = marcarEnCurso, hay = hayDhemax } = deps;
   if (!hay() || ahora.getTime() - (estado.t ?? 0) < cadaMs) return false;
   estado.t = ahora.getTime();
-  const turno = turnoDe(ahora);
+  // Turnos manuales con uno abierto: la ventana es la del turno iniciado, desde su inicio real hasta ahora (sin tope).
+  const manual = await turnoManual(db);
+  const turno = manual.manual && manual.turno ? `${manual.dia}_${manual.turno}` : turnoDe(ahora);
   const [dia, t] = turno.split('_');
-  const [desde, hasta] = ventana(t, dia);
+  let [desde, hasta] = ventana(t, dia);
+  if (manual.manual && manual.turno) [desde, hasta] = ventanaManual(manual, ahora);
   const cargas = await cargasDhemax(desde, new Date(Math.min(ahora.getTime(), hasta.getTime())));
   await marcar(cargas, ahora.getTime());
   const firma = `${turno}|${firmaCargas(cargas)}`;
