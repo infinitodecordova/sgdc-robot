@@ -2,7 +2,9 @@
 //
 // Corre con el robot del SGDC (a las :40). Solo actúa en el hueco entre turnos:
 //   - Nocturno (termina 07:30): se cierra en la pasada de las 07:40, antes de que entre el diurno (08:30).
-//   - Diurno (termina 20:00): se cierra en la pasada de las 20:40, antes de que entre el nocturno (22:00).
+//   - Diurno (carga hasta ~18:00): se cierra desde las 18:30 (hasta las 20:00): con el SGDC de las ~18:30 si ya llegó
+//     (datos >= 18:27) o, si a las 18:45 sigue atrasado, comprobando con los cargadores (Dhemax). Respaldo: si nadie
+//     lo cerró, se sigue intentando hasta las 22:00, antes de que entre el nocturno.
 //
 // Antes de cerrar:
 //   1. Comprueba con el SGDC: corrige % inicial, % final, pistola y jornada (como "Corregir con SGDC").
@@ -27,11 +29,15 @@ const PERSISTENTES = new Set(['PT', 'AV', 'FS', 'PIEA', 'TSC']);
 // El Power BI se actualiza ~:27/:32. Para cerrar, sus datos tienen que llegar al menos hasta
 // 40 minutos antes del fin del turno; si no, se considera caído.
 const MARGEN_SGDC_MIN = 40;
+// Cierre anticipado del diurno (18:30–20:00): el SGDC sirve si trae datos desde las 18:27; a las 18:45 se cierra igual.
+const AM_DATOS_MIN = 1827;
+const AM_ESPERA_HASTA = 1845;
+const AM_FIN_ANTICIPADO = 2000;
 
 // Ventanas de cierre (hora de Chile, HHMM) y fin de cada turno.
 const CIERRE = {
   PM: { desde: 740, hasta: 830, fin: [7, 30] }, // del día siguiente al que empezó
-  AM: { desde: 2040, hasta: 2200, fin: [20, 0] },
+  AM: { desde: 1830, hasta: 2200, fin: [20, 0] }, // desde 18:30 (antes 20:40)
 };
 
 /// Fecha real de una hora "de reloj" de Chile.
@@ -69,6 +75,33 @@ export function turnoAnterior(ahora) {
   if (hm >= 2040) return { turno: 'AM', dia };
   if (hm < 740) return { turno: 'AM', dia: ayer };
   return { turno: 'PM', dia: ayer };
+}
+
+/// Turno que toca cerrar ahora: desde las 18:30 el diurno de hoy; si no, el que acaba de terminar.
+export function turnoACerrar(ahora) {
+  const { dia, hm } = chile(ahora);
+  if (hm >= 1830 && hm < 2040) return { turno: 'AM', dia };
+  return turnoAnterior(ahora);
+}
+
+/// ¿Está al día el SGDC para cerrar? Diurno entre 18:30 y 20:00: datos desde las 18:27 del día del turno.
+/// Después (respaldo o nocturno): hasta 40 min antes del fin del turno.
+export function sgdcAlDia(turno, dia, ahora, datosSgdc) {
+  if (!datosSgdc) return false;
+  const { hm } = chile(ahora);
+  let minimo;
+  if (turno === 'AM' && hm >= CIERRE.AM.desde && hm < AM_FIN_ANTICIPADO) {
+    const [y, m, d] = partes(dia);
+    minimo = fechaChile(y, m, d, Math.floor(AM_DATOS_MIN / 100), AM_DATOS_MIN % 100);
+  } else {
+    minimo = new Date(ventana(turno, dia)[1].getTime() - MARGEN_SGDC_MIN * 60000);
+  }
+  return datosSgdc.getTime() >= minimo.getTime();
+}
+
+/// Diurno entre 18:30 y 18:45 con el SGDC aún sin llegar: se espera la próxima pasada (a las 18:45 cierra con Dhemax).
+export function esperarSgdc(turno, hm, sgdcOk) {
+  return turno === 'AM' && hm >= CIERRE.AM.desde && hm < AM_ESPERA_HASTA && !sgdcOk;
 }
 
 /// Relee `yaCerrado` justo antes del commit y guarda el batch (que incluye el candado). Devuelve false si otra
@@ -123,12 +156,15 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
     console.log('Cierre automático: no hay turno iniciado.');
     return;
   }
-  const { turno, dia } = manual.manual ? manual : turnoAnterior(ahora);
+  const { turno, dia } = manual.manual ? manual : turnoACerrar(ahora);
   const id = `${dia}_${turno}`;
   const v = CIERRE[turno];
   const [desde, hasta] = ventana(turno, dia);
 
-  if (manual.manual && ahora < hasta) {
+  // El diurno iniciado a mano también se cierra desde las 18:30 (ya pasó su horario de carga).
+  const [yy, mmx, ddx] = partes(dia);
+  const finHorario = turno === 'AM' ? fechaChile(yy, mmx, ddx, 18, 30) : hasta;
+  if (manual.manual && ahora < finHorario) {
     console.log(`Cierre automático: el turno ${nombre(turno)} del ${corta(dia)} sigue en curso.`);
     return;
   }
@@ -163,7 +199,11 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
   const { FieldValue, Timestamp } = await import('firebase-admin/firestore');
 
   // ¿Están al día los Power BI?
-  const sgdcOk = !!cargas && !!datosSgdc && datosSgdc.getTime() >= hasta.getTime() - MARGEN_SGDC_MIN * 60000;
+  const sgdcOk = !!cargas && sgdcAlDia(turno, dia, ahora, datosSgdc);
+  if (esperarSgdc(turno, hm, sgdcOk)) {
+    console.log(`Cierre automático: diurno ${corta(dia)} esperando el SGDC de las 18:30 (se cierra con Dhemax desde las 18:45).`);
+    return;
+  }
   const tallerDoc = (await db.doc('taller/flota').get()).data();
   const datosTaller = tallerDoc?.datos?.toDate?.() ?? null;
   // Mismas reglas que la corrección automática del taller: atrasado (> 150 min) o vacío = no se toca el PT.
