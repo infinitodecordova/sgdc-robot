@@ -14,6 +14,7 @@ export const ODOMETRO_MS = 30 * 60 * 1000; // el bus anda con el odómetro quiet
 export const KM_ANDA = 0.5; // la posición se movió esto entre dos lecturas = anda
 export const SOC_BAJA_ANDA = 5; // el SoC bajó esto (sin cargar) desde el último cambio del odómetro = anda
 const CAMBIO_ODO_KM = 0.05; // menos que esto no se considera cambio del odómetro
+export const KM_AVANCE_CIERRE = 0.5; // con "anda" abierto, el odómetro debe avanzar esto desde donde quedó pegado para cerrarlo
 
 export const TIPOS = ['SIN_DATOS', 'SIN_SOC', 'GPS_PEGADO', 'SIN_GPS', 'ODOMETRO_PEGADO'];
 
@@ -134,15 +135,21 @@ export class SeguimientoFallas {
   }
 }
 
-/// Línea del log público: solo conteos, sin patentes ni nombres.
+/// Línea del log público: solo conteos, sin patentes ni nombres. Los buses en taller NO cuentan como falla (01-12:
+/// desconectan las baterías para reparar): van aparte en "en taller (normal)".
 export function resumenLog(actuales) {
   const n = Object.fromEntries(TIPOS.map((t) => [t, 0]));
   let taller = 0;
+  let reales = 0;
   for (const a of actuales.values()) {
+    if (a.enTaller) {
+      taller++;
+      continue;
+    }
     n[a.tipo]++;
-    if (a.enTaller) taller++;
+    reales++;
   }
-  return `digiCAR: fallas abiertas ${actuales.size} (${TIPOS.map((t) => `${t} ${n[t]}`).join(', ')}; en taller ${taller})`;
+  return `digiCAR: fallas abiertas ${reales} (${TIPOS.map((t) => `${t} ${n[t]}`).join(', ')}); en taller (normal, no cuentan) ${taller}`;
 }
 
 const rad = (x) => (x * Math.PI) / 180;
@@ -155,16 +162,26 @@ function km(a, b) {
 /// Odómetro pegado: el bus anda pero el odómetro no cambia. `anterior` = el bus de la pasada anterior (con odometro, lat,
 /// lng, soc, enTerminal, odoFecha, odoSoc, odoAndaDesde). Anda = la posición se movió ≥ 0,5 km desde la pasada anterior,
 /// salió del terminal, va en ruta (`enRuta`) o el SoC bajó ≥ 5 puntos desde el último cambio del odómetro.
-/// Devuelve { odoFecha, odoSoc, odoAndaDesde, pegado } (horas en ms): se guardan en el bus para seguir entre corridas.
+/// Devuelve { odoFecha, odoSoc, odoAndaDesde, odoRef, pegado } (horas en ms): se guardan en el bus para seguir entre corridas.
 export function evaluarOdometro({ odometro, soc, lat, lng, enTerminal, enRuta, anterior, ahoraMs }) {
-  if (odometro == null) return { odoFecha: null, odoSoc: null, odoAndaDesde: null, pegado: false };
   const a = anterior;
-  if (a?.odometro == null || Math.abs(odometro - a.odometro) >= CAMBIO_ODO_KM) {
-    return { odoFecha: ahoraMs, odoSoc: soc ?? null, odoAndaDesde: null, pegado: false };
+  // Referencia = odómetro con que quedó (odoRef; en datos viejos, el de la pasada anterior).
+  const ref = a?.odoRef ?? a?.odometro ?? null;
+  const andaPrev = ms(a?.odoAndaDesde);
+  const pegadoDe = (desde) => desde != null && ahoraMs - desde >= ODOMETRO_MS;
+  if (odometro == null) {
+    // Pasada sin odómetro (01-12): no resetea ni cierra, se conserva el estado (antes parpadeaba al reabrir con otro desde).
+    if (ref == null) return { odoFecha: null, odoSoc: null, odoAndaDesde: null, odoRef: null, pegado: false };
+    return { odoFecha: ms(a.odoFecha), odoSoc: a.odoSoc ?? null, odoAndaDesde: andaPrev, odoRef: ref, pegado: pegadoDe(andaPrev) };
+  }
+  // Con "anda" abierto, solo un avance real (≥ 0,5 km desde donde quedó) lo reinicia; saltos chicos no (01-12).
+  const umbral = andaPrev != null ? KM_AVANCE_CIERRE : CAMBIO_ODO_KM;
+  if (ref == null || Math.abs(odometro - ref) >= umbral) {
+    return { odoFecha: ahoraMs, odoSoc: soc ?? null, odoAndaDesde: null, odoRef: odometro, pegado: false };
   }
   const odoFecha = ms(a.odoFecha) ?? ahoraMs;
   const odoSoc = a.odoSoc ?? soc ?? null;
-  let odoAndaDesde = ms(a.odoAndaDesde);
+  let odoAndaDesde = andaPrev;
   if (odoAndaDesde == null) {
     const movio = lat != null && lng != null && a.lat != null && a.lng != null
       && km({ lat: a.lat, lng: a.lng }, { lat, lng }) >= KM_ANDA;
@@ -172,7 +189,7 @@ export function evaluarOdometro({ odometro, soc, lat, lng, enTerminal, enRuta, a
     const baja = odoSoc != null && soc != null && odoSoc - soc >= SOC_BAJA_ANDA;
     if (movio || salio || enRuta || baja) odoAndaDesde = ahoraMs;
   }
-  return { odoFecha, odoSoc, odoAndaDesde, pegado: odoAndaDesde != null && ahoraMs - odoAndaDesde >= ODOMETRO_MS };
+  return { odoFecha, odoSoc, odoAndaDesde, odoRef: ref, pegado: pegadoDe(odoAndaDesde) };
 }
 
 const diaChile = (ahoraMs) => new Date(ahoraMs).toLocaleDateString('sv-SE', { timeZone: 'America/Santiago' });

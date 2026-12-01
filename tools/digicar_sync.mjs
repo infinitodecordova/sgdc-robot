@@ -396,6 +396,7 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
       odoFecha: tsOd(od.odoFecha),
       odoSoc: od.odoSoc,
       odoAndaDesde: tsOd(od.odoAndaDesde),
+      odoRef: od.odoRef, // odómetro de referencia con que quedó (un pegado solo cierra si avanza ≥ 0,5 km)
       odoPegado: od.pegado,
       soc: f.soc,
       fecha: f.socTs ? Timestamp.fromDate(f.socTs) : null,
