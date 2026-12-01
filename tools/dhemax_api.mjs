@@ -96,7 +96,15 @@ export class SesionDhemax {
     }
   }
 
-  async entrar() {
+  #entrando = null;
+
+  /// Entra a la plataforma. Si ya hay un login en curso, espera ese (nunca dos logins a la vez).
+  entrar() {
+    this.#entrando ??= this.#entrar().finally(() => { this.#entrando = null; });
+    return this.#entrando;
+  }
+
+  async #entrar() {
     this.token = null;
     const r = await this.#pedir('POST', 'auth/login', { email: this.usuario, password: this.clave }, { conToken: false });
     if (!r?.access_token) throw new ErrorDhemax('Dhemax rechazó el usuario o la contraseña', { sesion: true });

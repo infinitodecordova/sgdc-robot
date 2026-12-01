@@ -22,6 +22,10 @@
 // Si falla: sigue intentando en la pasada siguiente; avisa en ERRORES máximo 1 vez por hora (las fallas de red
 // no). Si Dhemax rechaza el login, pausa 1 h (pausaHasta) para no bloquear la cuenta.
 //
+// Órdenes desde la app (iniciar/detener carga, solo admin; 01-12): en modo loop escucha UN documento
+// (robot/pedidoDhemax) y manda la orden con el cliente aparte dhemax_comandos.mjs (lista cerrada de 2 rutas).
+// Interruptor config/dhemaxComandos.activo. Ver el encabezado de dhemax_comandos.mjs.
+//
 // Probar en el PC (no escribe nada; si faltan, pide usuario y clave):
 //   node dhemax_sync.mjs --probar                                   una pasada
 //   node dhemax_sync.mjs --probar --loop --cada 60 --minutos 5
@@ -32,6 +36,7 @@ import readline from 'node:readline';
 import { ErrorDhemax, SesionDhemax, diaChile, esErrorDeRed } from './dhemax_api.mjs';
 import { respaldarWorkflow } from './github_respaldo.mjs';
 import { corregirInicialDhemax, siConfiable } from './dhemax_inicial.mjs';
+import { escucharComandos } from './dhemax_comandos.mjs';
 
 const ESCRIBIR_MS = 5 * 60000; // dhemax/hoy: máximo 1 escritura cada 5 min (cargas nuevas)
 const GUARDAR_MS = 30 * 60000; // dhemax/hoy: control con el vivo aunque no haya cargas nuevas
@@ -113,6 +118,7 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
   // Estado en memoria (se parte de lo guardado para no perder la medición entre corridas).
   let cargas = { ...(previo.cargas ?? {}) };
   let vivo = { ...(previo.vivo ?? {}) };
+  let vivoLeido = null; // cuándo el robot leyó el vivo por última vez (ms; lo usan las órdenes)
   const datosVivo = new Map(); // pistola → hora del último dato visto (ms)
   for (const [p, v] of Object.entries(vivo)) if (v?.dato) datosVivo.set(p, v.dato);
   const intervalos = [...(previo.medicion?.intervalos ?? [])].slice(-200); // segundos entre datos en vivo
@@ -136,6 +142,17 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
     okControl = datos.ok;
   };
   let n = 0;
+  // Órdenes de la app: solo en el robot en vivo (loop) y escribiendo; en --probar nunca.
+  let cerrarOrdenes = () => {};
+  if (escribe && vueltas == null) {
+    try {
+      cerrarOrdenes = await escucharComandos(db, s, {
+        vivoDe: (p) => (vivo[p] && vivoLeido ? { estado: vivo[p].estado, leido: vivoLeido } : null),
+      });
+    } catch (e) {
+      console.log(`Dhemax: no pude escuchar las órdenes de la app (${String(e.message).slice(0, 80)})`);
+    }
+  }
 
   for (;;) {
     const ahora = new Date();
@@ -152,6 +169,7 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
         nuevoVivo[m.pistola] = { estado: m.estado, error: m.error, soc: m.soc, kw: m.kw, dato, conectado: m.conectado };
       }
       vivo = nuevoVivo;
+      vivoLeido = Date.now();
       const cargando = Object.entries(vivo).filter(([, x]) => /charg/i.test(x.estado ?? ''));
 
       // Informe de cargas cada INFORME_CADA pasadas (y siempre en la primera).
@@ -213,6 +231,7 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
           avisoError: FS.Timestamp.fromMillis(ultimoAviso), actualizado: FS.FieldValue.serverTimestamp() }, { merge: true });
         await control({ ok: false, error: `${error} (en pausa 1 h)`, cargando: 0, cargas: Object.keys(cargas).length, medicion: null });
         console.log('Dhemax: rechazó el login; pausa 1 h para no bloquear la cuenta.');
+        cerrarOrdenes();
         return;
       }
     }
@@ -288,6 +307,7 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
     if (Date.now() + cada * 1000 > finMs) break;
     await new Promise((r) => setTimeout(r, cada * 1000));
   }
+  cerrarOrdenes();
   console.log(`Dhemax: ${n} pasadas, ${escrituras} escrituras${escribe ? '' : ' (--probar)'}.`);
 }
 
