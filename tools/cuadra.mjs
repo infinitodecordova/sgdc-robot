@@ -34,8 +34,9 @@ import { fileURLToPath } from 'node:url';
 import { enTerminal, leerBitacora, patioParaEmparejar } from './bitacora.mjs';
 import { cercaDePistola, ubicarGps } from './pistola_gps.mjs';
 import { calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
-import { chile, condicionDe, ventanaManual, corteDeCierres, estadoTaller, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
+import { chile, condicionDe, crearEsEspecial, ventanaManual, corteDeCierres, estadoTaller, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
 import { turnoAnterior, ventana } from './cierre_automatico.mjs';
+import { avisarEspeciales, partirEspeciales } from './turno_especial.mjs';
 import { metaYMargen } from './propuestas.mjs';
 import { claveIA, esNuevo, explicar as explicarIA, explicarSemana } from './cuadra_ia.mjs';
 
@@ -637,10 +638,15 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
   // Turnos manuales con turno abierto: desde su inicio real hasta ahora, sin tope en el fin de la ventana por hora.
   let [desde, hasta] = ventana(t, dia);
   if (manual.manual) [desde, hasta] = ventanaManual(manual, ahora);
-  const cargas = await cargasDhemax(desde, new Date(Math.min(now, hasta.getTime())));
+  const cargasTodas = await cargasDhemax(desde, new Date(Math.min(now, hasta.getTime())));
+  // Turno especial (después del cierre del diurno y antes de las 20:00): no es de ningún turno; se avisa y no se juzga.
+  const esEspecial = crearEsEspecial(db, manual);
+  const { normales: cargas, especiales } = await partirEspeciales(cargasTodas, esEspecial);
+  const sgdcPartido = await partirEspeciales(sgdc?.cargas, esEspecial);
+  if (!probar) await avisarEspeciales(db, [...especiales, ...sgdcPartido.especiales]).catch((e) => console.warn('Cuadra: no se pudo avisar el turno especial:', e.message));
   if (!cargas.length) return console.log('Cuadra: Dhemax sin cargas en el turno (sin datos); no se juzga.');
   await marcar(cargas, now);
-  const sgdcTurno = (sgdc?.cargas ?? []).filter((c) => enVentana(c, desde.getTime(), hasta.getTime()));
+  const sgdcTurno = sgdcPartido.normales.filter((c) => enVentana(c, desde.getTime(), hasta.getTime()));
   const datos = ms(sgdc?.datos);
   const sgdcAlDia = datos != null && sgdcTurno.length > 0 && now - datos <= SGDC_AL_DIA_MIN * MIN;
   // ¿Cambió algo? (cargas que parten o terminan, SGDC nuevo). Si no y hace poco que se miró, no se lee más.

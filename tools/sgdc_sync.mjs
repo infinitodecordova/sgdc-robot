@@ -522,6 +522,13 @@ async function corregirTaller() {
 async function corregir(sgdc) {
   try {
     const { autoCorregir } = await import('./auto_correccion.mjs');
+    // Turno especial (después del cierre del diurno, antes de las 20:00): aviso al admin; la corrección no las asigna.
+    try {
+      const { avisarTurnoEspecial } = await import('./turno_especial.mjs');
+      await avisarTurnoEspecial(db, sgdc.cargas);
+    } catch (e) {
+      console.warn('No se pudo avisar el turno especial:', e.message);
+    }
     await autoCorregir(db, sgdc.cargas, { leerBuses: leerBuses() });
     return false;
   } catch (e) {

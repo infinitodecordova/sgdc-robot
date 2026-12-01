@@ -52,6 +52,7 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
 
 ## Reglas
 - Turnos: diurno 07:30–20:00, nocturno 20:00–07:30. Una carga pertenece al turno que la cerró.
+- Turno especial: una carga que empieza después del cierre del diurno y antes de las 20:00 (o de que se inicie un nocturno manual) no es de ningún turno: Cuadra no la juzga ni la sugiere; el admin la asigna a mano.
 - Meta de carga al desconectar: 95 % de 07:30 a 20:00 y 100 % de 20:00 a 07:30. Un margen menor (5 puntos de día,
   3 de noche) no es problema.
 - **Una carga por turno**: por norma cada bus carga una sola vez por turno. Excepciones: una incidencia (carga

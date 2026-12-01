@@ -213,6 +213,55 @@ export function ventanaManual(m, ahora) {
   return [new Date(inicioRealMs(`${m.dia}_${m.turno}`, m.desdeMs)), ahora];
 }
 
+/// ¿Es una carga de **turno especial**? (decisión del usuario, 01-12) Empezó después del cierre del diurno de ese día
+/// y antes de las 20:00 (o antes de que se inicie un nocturno manual: [nocturnoDesdeMs]; si lo iniciaron a las 19:40,
+/// sus cargas desde las 19:40 son suyas). Entre el cierre y las 20:00 no hay nadie en el terminal: la carga no se
+/// asigna sola a ningún turno y el admin decide a mano. Sin cierre del diurno ([cierreDiurnoMs] null) no hay especial.
+/// Una carga justo en el cierre (o antes) es del diurno. [dia] = 'AAAAMMDD' de la carga (por defecto, el de [inicioMs]).
+export function esTurnoEspecial(inicioMs, { cierreDiurnoMs = null, dia = null, nocturnoDesdeMs = null } = {}) {
+  if (inicioMs == null || cierreDiurnoMs == null) return false;
+  const d = dia ?? chile(new Date(inicioMs)).dia;
+  if (cierreDiurnoMs < inicioVentanaMs(`${d}_AM`)) return false; // el cierre es de otro día
+  const fin = Math.min(inicioVentanaMs(`${d}_PM`), nocturnoDesdeMs ?? Infinity);
+  return inicioMs > cierreDiurnoMs && inicioMs < fin;
+}
+
+/// Cuándo (ms) se cerró el diurno de ese día ('AAAAMMDD'); null si no hay cierre vigente (no anulado). 1 consulta.
+export async function cierreDiurnoDe(db, dia) {
+  const s = await db.collection('turnos')
+    .where('dia', '==', `${dia.slice(0, 4)}-${dia.slice(4, 6)}-${dia.slice(6, 8)}`).where('turno', '==', 'AM').get();
+  let max = null;
+  for (const d of s.docs) {
+    const x = d.data();
+    if (x.anulado === true) continue;
+    const c = x.cerradoEn?.toMillis?.() ?? x.cerradoEn?.toDate?.()?.getTime?.() ?? (x.cerradoEn instanceof Date ? x.cerradoEn.getTime() : null);
+    if (c != null && (max == null || c > max)) max = c;
+  }
+  return max;
+}
+
+const CACHE_ESPECIAL = new Map(); // dia → { ms, t }: el cierre del diurno se pregunta como mucho cada 5 min (30 si ya existe)
+const DESDE_TARDE_HM = 1500; // antes de las 15:00 nadie ha cerrado el diurno: ni se pregunta
+
+/// Clasificador async `(inicioMs) → ¿es turno especial?` con el cierre del diurno en memoria (casi sin lecturas:
+/// solo consulta si la carga empezó entre las 15:00 y las 20:00). [manual] = resultado de turnoManual (para un nocturno
+/// iniciado antes de las 20:00).
+export function crearEsEspecial(db, manual = null, cache = CACHE_ESPECIAL) {
+  return async (inicioMs) => {
+    if (inicioMs == null) return false;
+    const { dia, hm } = chile(new Date(inicioMs));
+    if (hm < DESDE_TARDE_HM || hm >= 2000) return false;
+    const hoy = Date.now();
+    let e = cache.get(dia);
+    if (!e || hoy - e.t > (e.ms == null ? 5 : 30) * 60000) {
+      e = { ms: await cierreDiurnoDe(db, dia), t: hoy };
+      cache.set(dia, e);
+    }
+    const nocturnoDesdeMs = manual?.manual && manual.turno === 'PM' && manual.dia === dia ? manual.desdeMs ?? null : null;
+    return esTurnoEspecial(inicioMs, { cierreDiurnoMs: e.ms, dia, nocturnoDesdeMs });
+  };
+}
+
 /// Clave 'AAAAMMDD_AM' del turno que se corrige ahora: el iniciado, o el que toca por la hora.
 /// Null si los turnos son manuales y no hay ninguno iniciado.
 export async function turnoACorregir(db, ahora, manual = null) {
@@ -297,8 +346,15 @@ export async function autoCorregir(db, cargas, { leerBuses = null } = {}) {
   if (cierre) console.log(`Corrección automática: último cierre o limpieza ${cierre.toISOString()}.`);
   const porPpu = new Map();
   let antiguas = 0;
+  let especiales = 0;
+  const esEspecial = crearEsEspecial(db, manual);
   for (const c of cargas) {
     const f = c.inicio ?? c.reserva;
+    // Turno especial (entre el cierre del diurno y las 20:00): no es de ningún turno, no se asigna sola.
+    if (f && (await esEspecial(new Date(f).getTime()))) {
+      especiales++;
+      continue;
+    }
     if (!f || !perteneceAlTurno(new Date(f).getTime(), { turno, manual: manual.manual, desdeMs: manual.desdeMs })) continue;
     if (cierre && f <= cierre) {
       antiguas++;
@@ -309,6 +365,7 @@ export async function autoCorregir(db, cargas, { leerBuses = null } = {}) {
   }
 
   if (antiguas) console.log(`Corrección automática: ${antiguas} cargas son de antes del cierre de turno, no se tocan.`);
+  if (especiales) console.log(`Corrección automática: ${especiales} cargas son de turno especial, no se asignan a ningún turno.`);
 
   const { FieldValue } = await import('firebase-admin/firestore');
   const buses = { docs: await docsSemaforo(db, leerBuses) };

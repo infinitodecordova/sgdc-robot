@@ -13,7 +13,7 @@
 // Lecturas: solo cuando hay cargas nuevas (~50 por turno): las reglas (~4) + 1 por pistola + el historial del bus.
 
 import {
-  ETIQUETAS, adminEnTurno, fmt, perteneceAlTurno, turnoACorregir, turnoAnteriorEnEspera, turnoManual, ultimoCierre, yaCerrado,
+  ETIQUETAS, adminEnTurno, crearEsEspecial, fmt, perteneceAlTurno, turnoACorregir, turnoAnteriorEnEspera, turnoManual, ultimoCierre, yaCerrado,
 } from './auto_correccion.mjs';
 
 const TOLERANCIA = 2; // puntos de %
@@ -85,7 +85,9 @@ export async function corregirInicialDhemax(db, nuevas, cargas, ahora = new Date
   const cierre = aMs(await ultimoCierre(db, turno));
 
   const { FieldValue } = await import('firebase-admin/firestore');
+  const esEspecial = crearEsEspecial(db, manual);
   for (const carga of lista) {
+    if (await esEspecial(carga.ini)) continue; // turno especial: no es de ningún turno, no se le pone % inicial
     if (!perteneceAlTurno(carga.ini, { turno, manual: manual.manual, desdeMs: manual.desdeMs })) continue;
     const s = await db.collection('semaforoch').where('coordenada', '==', carga.p).get();
     if (s.empty) {
