@@ -24,13 +24,18 @@
 //   - El cruce se guarda en dhemaxTurnos/<id del turno> (lo usa la app en "Cargas sin SGDC").
 //   Si Dhemax no responde, se revisa como antes, solo con el SGDC.
 // Cada turno se revisa una sola vez (candado en privado/revision_<id del turno>).
-// No cambia lo anotado: solo avisa y deja el resultado en turnos/<id>.verificacion (lo muestra el historial). Lecturas: ~3 turnos + ~6 candados por pasada y, una vez por
-// turno, sus cargas del SGDC (~40–80).
+// Consolidación (01-12): lo que calza sin duda (SGDC y cargador de acuerdo: pistola o % final, `correccionDe`) se
+// aplica a la foto del turno (`consolidarFoto`, una transacción; interruptor `config/autoSgdc.consolidar`, tope
+// MAX_CONSOLIDAR por turno). Lo dudoso solo se avisa. Después Cuadra (`pendientesDeTurnoCerrado`) juzga la foto ya
+// consolidada y el resultado queda en turnos/<id>.verificacion (lo muestra el historial, con "Comprobado por Cuadra").
+// Lecturas: ~3 turnos + ~6 candados por pasada y, una vez por turno, sus cargas del SGDC (~40–80); más, si hay algo
+// que consolidar, config/autoSgdc 1 + turno 1, y para Cuadra 4. Escrituras extra: turno 1 + actividad (1 por bus).
 
 import { Timestamp, FieldValue } from 'firebase-admin/firestore';
 import { chile, reasignarReservas } from './auto_correccion.mjs';
 import { ventana } from './cierre_automatico.mjs';
 import { correccionDe } from './propuestas.mjs';
+import { pendientesDeTurnoCerrado } from './cuadra.mjs';
 import { calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, paraFirestore, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
 
 // Sin hora de cierre (no pasa con turnos cerrados): el SGDC tiene que llegar 20 min después del fin de la ventana.
@@ -45,6 +50,10 @@ const DHEMAX_REINTENTO_H = 4; // si Dhemax falla o viene vacío para un turno, n
 const SUBE = 2; // puntos: % final que supera al inicial en más que esto = se anotó como cargado
 const TOLERANCIA = 2; // puntos: diferencia aceptada entre el % final anotado y el del SGDC
 const CORTA_PCT = 2; // carga del SGDC sin anotar que sube esto o menos: no cuenta como problema
+
+// Consolidación de la foto: tope de correcciones por turno (si hay más, algo raro pasa y no se toca nada).
+export const MAX_CONSOLIDAR = 10;
+export const NOMBRE_CONSOLIDADO = 'Consolidado con SGDC/Dhemax';
 
 const norma = (p) => String(p ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const aFecha = (x) => x?.toDate?.() ?? x ?? null;
@@ -291,6 +300,75 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
   return out;
 }
 
+/// Aplica a una copia de la foto las correcciones que siguen valiendo (pura). Cambia solo el campo malo, solo si lo
+/// anotado sigue siendo lo que vio la revisión, y deja en el bus `consolidado: { campo, antes, despues, fuente, en }`.
+/// El % final solo se consolida si la carga terminó a más tardar al cierre (`cerradoMs`): una carga que terminó después
+/// pertenece al turno siguiente y su % queda como sugerencia para el admin. El fin va en la clave (`PCT_FINAL|%|finMs`).
+/// Devuelve { buses, aplicadas: [corrección] }.
+export function aplicarConsolidacion(busesFoto, correcciones, en, { cerradoMs = null } = {}) {
+  const buses = (busesFoto ?? []).map((b) => ({ ...b }));
+  const aplicadas = [];
+  for (const c of correcciones ?? []) {
+    const b = buses.find((x) => norma(x.ppu ?? x.id) === norma(c.ppu));
+    if (!b) continue;
+    if (c.tipo === 'pistola') {
+      if (!PISTOLAS.has(c.real) || !PISTOLAS.has(c.anotado) || b.coordenada !== c.anotado) continue;
+      b.consolidado = { campo: 'coordenada', antes: b.coordenada, despues: c.real, fuente: 'sgdc+dhemax', en };
+      b.coordenada = c.real;
+    } else if (c.tipo === 'pctFinal') {
+      if (!Number.isFinite(c.real) || c.real < 0 || c.real > 100) continue;
+      if (!Number.isFinite(b.pctFinal) || !Number.isFinite(c.anotado) || Math.abs(b.pctFinal - c.anotado) > 0.5) continue;
+      const fin = Number(String(c.clave ?? '').split('|')[2]);
+      if (!Number.isFinite(fin) || !Number.isFinite(cerradoMs) || fin > cerradoMs) continue;
+      b.consolidado = { campo: 'pctFinal', antes: b.pctFinal, despues: c.real, fuente: 'sgdc+dhemax', en };
+      b.pctFinal = c.real;
+    } else continue;
+    aplicadas.push(c);
+  }
+  return { buses, aplicadas };
+}
+
+/// Consolida la foto de un turno cerrado con las correcciones seguras. Una transacción: relee el turno, comprueba que es
+/// el mismo (`dia`/`turno`) y sigue cerrado, que lo anotado sigue igual, cambia solo ese campo y deja una entrada en
+/// `actividad` por bus. No toca `editadoPor*` (queda el último editor humano): el rastro va en `consolidado` (bus),
+/// `verificacion` y `actividad`. En la misma transacción deja un `verificacion` provisional (`provisional(aplicadas)`), para que
+/// la foto nunca quede consolidada sin marca si la corrida muere antes del resultado final.
+/// Interruptor `config/autoSgdc.consolidar` (encendido salvo que sea false). Sobre MAX_CONSOLIDAR correcciones, no hace nada.
+/// Devuelve { aplicadas: [corrección], buses?, motivo? } (motivo: 'apagado' | 'tope').
+export async function consolidarFoto(db, turnoId, correcciones, { ahora = new Date(), titulo = '', dia, turno, provisional = null } = {}) {
+  if (!correcciones?.length) return { aplicadas: [] };
+  if (correcciones.length > MAX_CONSOLIDAR) return { aplicadas: [], motivo: 'tope' };
+  const cfg = (await db.doc('config/autoSgdc').get()).data() ?? {};
+  if (cfg.consolidar === false) return { aplicadas: [], motivo: 'apagado' };
+  const ref = db.collection('turnos').doc(turnoId);
+  const en = Timestamp.fromDate(ahora);
+  return db.runTransaction(async (tx) => {
+    const datos = (await tx.get(ref)).data();
+    if (!datos || datos.anulado === true || !datos.cerradoEn) return { aplicadas: [] };
+    if ((dia != null && datos.dia !== dia) || (turno != null && datos.turno !== turno)) return { aplicadas: [] };
+    const cerradoMs = aFecha(datos.cerradoEn)?.getTime?.() ?? null;
+    const { buses, aplicadas } = aplicarConsolidacion(datos.buses, correcciones, en, { cerradoMs });
+    if (!aplicadas.length) return { aplicadas: [] };
+    tx.update(ref, { buses, ...(provisional ? { verificacion: provisional(aplicadas) } : {}) });
+    for (const c of aplicadas) {
+      tx.set(db.collection('actividad').doc(), {
+        fecha: FieldValue.serverTimestamp(), uid: null, nombre: NOMBRE_CONSOLIDADO, tipo: 'Editó turno',
+        detalle: `Turno ${titulo}: ${c.ppu} ${c.tipo === 'pctFinal' ? '% final' : 'pistola'} ${c.anotado} → ${c.real} ` +
+          '(consolidado con SGDC y cargador)',
+        ppu: c.ppu,
+      });
+    }
+    return { aplicadas, buses };
+  });
+}
+
+/// Resultado de Cuadra sobre el turno cerrado: ok = nada por revisar; pendientes = lo que no cuadra de la revisión
+/// (después de consolidar) más lo que Cuadra deja abierto. Va en `verificacion.cuadra`.
+export const cuadraDe = ({ problemas, pendientesCuadra, en }) => {
+  const pendientes = problemas + pendientesCuadra;
+  return { ok: pendientes === 0, pendientes, en };
+};
+
 /**
  * Decide si un turno cerrado ya se puede revisar. El turno termina cuando se cerró (`cerradoEn`; sus cargas son
  * las que empezaron antes) y basta la primera publicación del SGDC posterior al cierre, siempre que ninguna
@@ -372,6 +450,7 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
     // Si Dhemax falló o vino vacío para este turno, no se vuelve a pedir antes de DHEMAX_REINTENTO_H
     // (privado/dhemax_intento_<turno>; solo se lee y escribe cuando de verdad se iba a pedir).
     let dh = null;
+    let deDhemax = [];
     if (hayDhemax()) {
       const refIntento = db.collection('privado').doc(`dhemax_intento_${d.id}`);
       const ultimo = probar ? null : aFecha((await refIntento.get()).data()?.fecha)?.getTime() ?? null;
@@ -380,7 +459,7 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
       } else {
         let fallo = false;
         try {
-          const deDhemax = await cargasDhemaxEntre(desde, finEfectivo);
+          deDhemax = await cargasDhemaxEntre(desde, finEfectivo);
           // Ninguna carga en todo un turno es una respuesta vacía de Dhemax, no un turno sin cargas.
           if (deDhemax.length) dh = emparejar(t.buses ?? [], deDhemax, delTurno.filter((c) => c.pistola && c.inicio));
           else fallo = true;
@@ -400,10 +479,10 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
     }
     if (!revisar || (soloCargadores && !dh)) continue;
 
-    const sugerencias = [];
-    const sinPatio = [];
-    const info = {};
-    const problemas = problemasTurno(t, delTurno, sugerencias, sinPatio, dh, info);
+    let sugerencias = [];
+    let sinPatio = [];
+    let info = {};
+    let problemas = problemasTurno(t, delTurno, sugerencias, sinPatio, dh, info);
     for (const h of cortesSgdc(delTurno).horas) {
       console.log(`Revisión de turnos: el SGDC se cortó ~${hm(h)} en el ${titulo}; ` +
         `${dh ? 'esas cargas se comparan con el cargador.' : 'no se revisa el % final de esas cargas.'}`);
@@ -419,7 +498,10 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
     if (sinPatio.length) console.log(`    anotadas sin patio en vivo (no se acusan): ${sinPatio.join(' · ')}`);
     for (const x of info.correcciones) console.log(`    corrección propuesta: ${x.ppu} ${x.tipo} ${x.anotado} → ${x.real}`);
     for (const x of sugerencias) console.log(`    sugerencia: carga de ${x.pistola} ${x.de} → ${x.a} (${x.kwh ?? '—'} kWh)`);
-    if (probar) continue;
+    if (probar) {
+      if (info.correcciones.length) console.log(`    (prueba) se consolidarían ${info.correcciones.length} correcciones en la foto.`);
+      continue;
+    }
 
     // El candado primero: si otra corrida ya lo revisó, no se repite el aviso.
     try {
@@ -431,11 +513,63 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
       if (e.code === 6 || /already exists/i.test(e.message)) continue;
       throw e;
     }
+    // Consolidación: lo que calza sin duda se aplica a la foto y se vuelve a revisar sobre la foto corregida.
+    let tFoto = t;
+    let aplicadas = [];
+    const enAplicada = Timestamp.fromDate(ahora);
+    const marcadas = (l) => l.map((c) => ({ ...c, aplicada: true, aplicadaPor: NOMBRE_CONSOLIDADO, aplicadaEn: enAplicada }));
+    if (!soloCargadores && dh && info.correcciones.length) {
+      try {
+        // Verificación provisional en la misma transacción: si la corrida muere después, la foto igual queda marcada.
+        const provisional = (l) => ({
+          sgdc: true, cargadores: true, problemas: Math.max(0, problemas.length - l.length),
+          confirmadas: info.confirmadas.length, consolidadas: l.length,
+          correcciones: [...marcadas(l), ...info.correcciones.filter((c) => !l.includes(c))],
+          cuadra: null, revisado: FieldValue.serverTimestamp(),
+        });
+        const r = await consolidarFoto(db, d.id, info.correcciones, { ahora, titulo, dia: t.dia, turno: t.turno, provisional });
+        aplicadas = r.aplicadas;
+        if (r.motivo === 'tope') console.log(`Revisión de turnos: ${titulo} · ${info.correcciones.length} correcciones (más de ${MAX_CONSOLIDAR}): no se consolida nada, queda para el admin.`);
+        if (r.motivo === 'apagado') console.log(`Revisión de turnos: ${titulo} · consolidación apagada (config/autoSgdc.consolidar): solo se avisa.`);
+        if (aplicadas.length) {
+          console.log(`Revisión de turnos: ${titulo} · consolidadas en la foto: ${aplicadas.map((c) => `${c.ppu} ${c.anotado}→${c.real}`).join(' · ')}.`);
+          tFoto = { ...t, buses: r.buses };
+          sugerencias = [];
+          sinPatio = [];
+          info = {};
+          dh = emparejar(tFoto.buses ?? [], deDhemax, delTurno.filter((c) => c.pistola && c.inicio));
+          problemas = problemasTurno(tFoto, delTurno, sugerencias, sinPatio, dh, info);
+          console.log(`Revisión de turnos: ${titulo} · después de consolidar: ${problemas.length ? `${problemas.length} a revisar` : 'todo cuadra'}.`);
+        }
+      } catch (e) {
+        console.log(`Revisión de turnos: no se pudo consolidar el ${titulo} (${e.message}); queda solo el aviso.`);
+      }
+    }
+    // Cuadra juzga la foto ya consolidada (necesita los cargadores).
+    let cuadra = null;
+    if (deDhemax.length) {
+      try {
+        const { pendientes } = await pendientesDeTurnoCerrado(db, {
+          key: `${dia}_${t.turno}`, buses: tFoto.buses, cargas: deDhemax, sgdcT: delTurno,
+          cerradoMs: aFecha(t.cerradoEn)?.getTime() ?? hasta.getTime(), sgdcAlDia: !soloCargadores,
+        });
+        cuadra = cuadraDe({ problemas: problemas.length, pendientesCuadra: pendientes, en: FieldValue.serverTimestamp() });
+        console.log(`Revisión de turnos: ${titulo} · Cuadra: ${cuadra.ok ? 'comprobado' : `${cuadra.pendientes} por revisar`}.`);
+      } catch (e) {
+        console.log(`Revisión de turnos: Cuadra no pudo juzgar el ${titulo} (${e.message}).`);
+      }
+    }
     // Resultado en el mismo turno: el historial de la app muestra ✓✓ / ✓ / ⚠ N sin leer nada más.
     await db.collection('turnos').doc(d.id).update({
       verificacion: {
         sgdc: !soloCargadores, cargadores: !!dh, problemas: problemas.length,
-        confirmadas: info.confirmadas.length, correcciones: info.correcciones, revisado: FieldValue.serverTimestamp(),
+        confirmadas: info.confirmadas.length, consolidadas: aplicadas.length,
+        correcciones: [
+          ...marcadas(aplicadas),
+          ...info.correcciones,
+        ],
+        ...(cuadra ? { cuadra } : {}),
+        revisado: FieldValue.serverTimestamp(),
       },
     });
     if (!soloCargadores && !problemas.length) await resolverAvisoCierre(db, `cierre_${dia}_${t.turno}`, info.confirmadas.length);
@@ -475,6 +609,7 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
         (info.erroresSgdc.length
           ? `\n\nError del SGDC (lo anotado está bien, no cuenta): ${info.erroresSgdc.map((p) => `\n• ${p}`).join('')}`
           : '') +
+        (aplicadas.length ? `\n\nConsolidado en la foto con el SGDC y el cargador: ${aplicadas.length}.` : '') +
         (info.confirmadas.length
           ? `\n\n${info.confirmadas.length} ${info.confirmadas.length === 1 ? 'carga que el SGDC no tiene quedó confirmada' : 'cargas que el SGDC no tiene quedaron confirmadas'} con el cargador.`
           : '') +

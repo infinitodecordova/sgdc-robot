@@ -722,6 +722,35 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
   return { resumen, escribio: !probar, auto };
 }
 
+/// Juicio de Cuadra sobre la foto de un turno cerrado (puro, sin Firestore): { hallazgos, resumen, pistolas, informe }.
+/// El informe separa lo corregido solo, lo que sigue pendiente y lo resuelto en el turno.
+export function juzgarTurnoCerrado({ buses, cargas, sgdcT = [], bitacora = {}, acciones = {}, previos = {}, key, cerradoMs, sgdcAlDia = false }) {
+  const { hallazgos, resumen, pistolas } = revisarCuadra({
+    buses: (buses ?? []).map((b) => ({ ...b, id: b.id ?? norma(b.ppu) })), dhemax: cargas, sgdc: sgdcT, bitacora,
+    ahora: cerradoMs, turno: key, sgdcAlDia, previos: previos ?? {}, acciones,
+  });
+  conservarIA(hallazgos, previos ?? {});
+  const l = Object.values(hallazgos);
+  const corto = (h) => ({ id: h.id, tipo: h.tipo, ppu: h.ppu ?? null, texto: h.texto });
+  const informe = {
+    corregidasSolas: l.filter((h) => h.estado === 'corregido').map(corto),
+    pendientes: l.filter((h) => h.estado === 'abierto' && !h.informativo).map(corto),
+    resueltas: l.filter((h) => ['aplicado', 'resuelto'].includes(h.estado)).map((h) => ({ id: h.id, por: h.por ?? 'en el turno' })),
+  };
+  return { hallazgos, resumen, pistolas, informe };
+}
+
+/// Cuadra vuelve a juzgar un turno cerrado (por ejemplo después de consolidar su foto con el SGDC y los cargadores) y
+/// devuelve cuántas cosas siguen por revisar. No escribe nada. 4 lecturas (bitácora 2, acciones 1, cuadra/<turno>/detalle/todo 1).
+/// `cargas` = cargas de Dhemax del turno (crudas); `sgdcT` = cargas del SGDC del turno.
+export async function pendientesDeTurnoCerrado(db, { key, buses, cargas, sgdcT = [], cerradoMs, sgdcAlDia = false }) {
+  const bitacora = await leerBitacora(db, key);
+  const acciones = (await db.doc(`cuadra/${key}/detalle/acciones`).get()).data() ?? {};
+  const todo = (await db.doc(`cuadra/${key}/detalle/todo`).get()).data() ?? {};
+  const { informe } = juzgarTurnoCerrado({ buses, cargas, sgdcT, bitacora, acciones, previos: todo.hallazgos, key, cerradoMs, sgdcAlDia });
+  return { pendientes: informe.pendientes.length, informe };
+}
+
 /// Informe del turno que acaba de cerrarse: una última pasada sobre su foto (turnos/*), con lo anotado al cierre.
 /// Deja `informe` en el detalle y `cerrado: true` en el resumen; después ese turno no se vuelve a revisar.
 async function informeDelAnterior(db, { ahora, sgdc, probar, cargasDhemax = cargasDhemaxEntre }) {
@@ -746,18 +775,9 @@ async function informeDelAnterior(db, { ahora, sgdc, probar, cargasDhemax = carg
   const bitacora = await leerBitacora(db, key);
   const acciones = (await db.doc(`cuadra/${key}/detalle/acciones`).get()).data() ?? {};
   const todo = (await db.doc(`cuadra/${key}/detalle/todo`).get()).data() ?? {};
-  const { hallazgos, resumen, pistolas } = revisarCuadra({
-    buses: (cierre.buses ?? []).map((b) => ({ ...b, id: b.id ?? norma(b.ppu) })), dhemax: cargas, sgdc: sgdcT, bitacora,
-    ahora: cerradoMs, turno: key, sgdcAlDia, previos: todo.hallazgos ?? {}, acciones,
+  const { hallazgos, resumen, pistolas, informe } = juzgarTurnoCerrado({
+    buses: cierre.buses, cargas, sgdcT, bitacora, acciones, previos: todo.hallazgos, key, cerradoMs, sgdcAlDia,
   });
-  conservarIA(hallazgos, todo.hallazgos ?? {});
-  const l = Object.values(hallazgos);
-  const corto = (h) => ({ id: h.id, tipo: h.tipo, ppu: h.ppu ?? null, texto: h.texto });
-  const informe = {
-    corregidasSolas: l.filter((h) => h.estado === 'corregido').map(corto),
-    pendientes: l.filter((h) => h.estado === 'abierto' && !h.informativo).map(corto),
-    resueltas: l.filter((h) => ['aplicado', 'resuelto'].includes(h.estado)).map((h) => ({ id: h.id, por: h.por ?? 'en el turno' })),
-  };
   console.log(`Cuadra ${key} (cerrado): ${informe.corregidasSolas.length} corregidas solas, ${informe.pendientes.length} pendientes, ${informe.resueltas.length} resueltas.`);
   if (!probar) {
     const { FieldValue } = await import('firebase-admin/firestore');
