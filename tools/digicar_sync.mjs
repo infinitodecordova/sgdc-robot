@@ -893,7 +893,8 @@ async function pasadaFallas({ db, fallas, flota, mios, buses, ahoraMs, FieldValu
   try {
     const filas = new Map(mios.map((f) => [f.ppu, f]));
     const enLugarTaller = new Set(Object.entries(buses).filter(([, b]) => b.lugarTipo === 'taller').map(([p]) => p));
-    const actuales = fallasActuales({ flota, filas, buses, taller: fallas.taller, enLugarTaller, ahoraMs });
+    const abiertas = fallas.seguimiento.registro.abiertas;
+    const actuales = fallasActuales({ flota, filas, buses, taller: fallas.taller, enLugarTaller, abiertas, ahoraMs });
     const { escribir, registro } = fallas.seguimiento.evaluar(actuales, ahoraMs);
     const linea = resumenLog(actuales);
     if (linea !== fallas.ultimaLinea) console.log(linea); // al empezar y cuando cambia (no una por minuto)

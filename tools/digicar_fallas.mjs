@@ -52,7 +52,9 @@ export function clasificarFalla(fila, { ahoraMs, gpsPegado = false, odoPegado = 
 
 /// Fallas de ahora: Map ppu → { tipo, desde, enTaller }. `filas` = Map ppu → fila de digiCAR; `buses` = lo calculado
 /// (gpsPegado); `taller` = Set de PPU del reporte de taller; `enLugarTaller` = Set de PPU que digiCAR ve en un taller.
-export function fallasActuales({ flota, filas, buses = {}, taller = new Set(), enLugarTaller = new Set(), ahoraMs }) {
+/// `abiertas` = registro.abiertas: un GPS_PEGADO abierto sigue mientras no llegue una posición válida más nueva que su
+/// `desde` (apagar el bus, entrar al terminal o resetearse gpsPegado no lo cierra: parpadeaba con el mismo desde, 01-12).
+export function fallasActuales({ flota, filas, buses = {}, taller = new Set(), enLugarTaller = new Set(), abiertas = {}, ahoraMs }) {
   const r = new Map();
   for (const ppu of flota) {
     const fila = filas.get(ppu) ?? null;
@@ -60,9 +62,15 @@ export function fallasActuales({ flota, filas, buses = {}, taller = new Set(), e
       odoPegado: buses[ppu]?.odoPegado === true, posInvalida: fila?.posInvalida === true, encendido: fila?.encendido ?? null,
       geoTerminal: buses[ppu]?.geoTerminal === true, actividadMs: fila?.actividadMs ?? null,
       enTerminal: buses[ppu]?.enTerminal === true });
-    if (!tipo) continue;
     const socMs = ms(fila?.socTs);
     const posMs = ms(fila?.posTs);
+    const previa = abiertas[ppu];
+    if (tipo !== 'GPS_PEGADO' && previa?.tipo === 'GPS_PEGADO' && (posMs == null || posMs <= previa.desde
+        || fila?.posInvalida === true)) {
+      r.set(ppu, { tipo: 'GPS_PEGADO', desde: previa.desde, enTaller: taller.has(ppu) || enLugarTaller.has(ppu) });
+      continue;
+    }
+    if (!tipo) continue;
     const ultimo = Math.max(socMs ?? 0, posMs ?? 0);
     const desde = tipo === 'SIN_DATOS' ? (ultimo || ahoraMs)
       : tipo === 'GPS_PEGADO' ? (posMs ?? ahoraMs)
