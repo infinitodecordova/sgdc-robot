@@ -1,6 +1,6 @@
 // Turno especial (decisión del usuario, 01-12): una carga que empieza entre el cierre del diurno y las 20:00 no es de
 // ningún turno. Los robots no la asignan (ver `esTurnoEspecial` en auto_correccion.mjs); aquí se avisa al admin, una vez
-// por carga, en `errores/especial_<AAAAMMDD>` para que la asigne a mano desde el Historial.
+// por carga, en `errores/especial_<AAAAMMDD>` para que la asigne a mano desde los botones del aviso en Errores.
 // Sin lecturas nuevas por pasada: usa las cargas que el vigilante ya tiene en memoria (SGDC y Dhemax). Solo lee el
 // documento del aviso una vez por día y por proceso (para no repetir lo ya avisado tras un reinicio).
 import { chile, crearEsEspecial, turnoManual } from './auto_correccion.mjs';
@@ -19,6 +19,8 @@ export const normalizarCarga = (c) => ({
   inicio: aMs(c.inicio ?? c.reserva ?? c.ini),
   kwh: c.kwh ?? null,
   ppu: c.ppu ?? null,
+  socIni: c.socInicio ?? c.socIni ?? null,
+  socFin: c.socFin ?? null,
 });
 
 /// Separa una lista de cargas: { normales (las mismas, sin tocar), especiales (normalizadas) } según [esEspecial]
@@ -70,13 +72,19 @@ export async function avisarEspeciales(db, especiales, { memo = MEMO, fv = null 
     let st = memo.get(dia);
     if (!st) {
       const ya = (await db.collection('errores').doc(`especial_${dia}`).get()).data()?.especiales ?? [];
-      st = { lista: ya.map((x) => ({ pistola: x.pistola, inicio: aMs(x.inicio), kwh: x.kwh ?? null, ppu: x.ppu ?? null })) };
+      st = { lista: ya.map((x) => ({ ...x, inicio: aMs(x.inicio), kwh: x.kwh ?? null, ppu: x.ppu ?? null, socIni: x.socIni ?? null, socFin: x.socFin ?? null })) };
       memo.set(dia, st);
     }
     const conocida = st.lista.find((x) => mismaCarga(x, c));
     if (conocida) {
-      conocida.ppu ??= c.ppu; // lo que se sepa después queda en memoria (no vale otra escritura)
+      // La vio primero Dhemax (sin patente) y ahora el SGDC trae la ppu: se completa el mismo elemento (una escritura
+      // extra, solo en ese caso). Kwh y % se completan en memoria sin escribir.
+      const nuevaPpu = !conocida.ppu && !!c.ppu;
+      conocida.ppu ||= c.ppu ?? null;
       conocida.kwh ??= c.kwh;
+      conocida.socIni ??= c.socIni;
+      conocida.socFin ??= c.socFin;
+      if (nuevaPpu) nuevasPorDia.set(dia, nuevasPorDia.get(dia) ?? 0);
       continue;
     }
     st.lista.push({ ...c });
@@ -86,10 +94,14 @@ export async function avisarEspeciales(db, especiales, { memo = MEMO, fv = null 
   const { FieldValue } = fv ? { FieldValue: fv } : await import('firebase-admin/firestore');
   let total = 0;
   for (const [dia, n] of nuevasPorDia) {
+    const ref = db.collection('errores').doc(`especial_${dia}`);
     const lista = memo.get(dia).lista.sort((a, b) => a.inicio - b.inicio);
+    // Lo que el admin ya asignó desde la app (aplicada) no se pierde: se relee justo antes de escribir.
+    const enDoc = (await ref.get()).data()?.especiales ?? [];
+    for (const x of lista) x.aplicada = enDoc.find((y) => y.aplicada && mismaCarga({ pistola: y.pistola, inicio: aMs(y.inicio) }, x))?.aplicada ?? x.aplicada;
     const mensaje = `Carga en turno especial (después del cierre del diurno y antes de las 20:00; no es de ningún turno): ` +
-      `${lista.map(textoEspecial).join(' · ')}. Asígnala a un turno desde el Historial.`;
-    await db.collection('errores').doc(`especial_${dia}`).set({
+      `${lista.map(textoEspecial).join(' · ')}. Asígnala a un turno con los botones de este aviso (Errores).`;
+    await ref.set({
       origen: 'turno especial',
       donde: 'GitHub Actions · sgdc-robot',
       mensaje,
@@ -99,9 +111,12 @@ export async function avisarEspeciales(db, especiales, { memo = MEMO, fv = null 
       ultimoUsuario: 'robot',
       usuarios: FieldValue.arrayUnion('robot'),
       veces: FieldValue.increment(n),
-      resuelto: false,
+      resuelto: lista.every((x) => x.aplicada),
       dia,
-      especiales: lista.map((x) => ({ pistola: x.pistola, inicio: x.inicio, kwh: x.kwh ?? null, ppu: x.ppu ?? null })),
+      especiales: lista.map((x) => ({
+        pistola: x.pistola, inicio: x.inicio, kwh: x.kwh ?? null, ppu: x.ppu ?? null, socIni: x.socIni ?? null, socFin: x.socFin ?? null,
+        ...(x.aplicada ? { aplicada: x.aplicada } : {}),
+      })),
     }, { merge: true });
     console.log('Aviso al admin:', mensaje);
     total += n;
