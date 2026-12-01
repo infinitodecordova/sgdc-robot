@@ -83,6 +83,27 @@ export function cortesSgdc(cargas) {
   return { cortadas, horas };
 }
 
+/// ¿Se puede cerrar solo el aviso del cierre automático? Solo si se revisó con el SGDC, no hay problemas y el aviso
+/// sigue abierto y no habla del taller (esta revisión no lo comprueba).
+export function debeResolverCierre(aviso, { soloCargadores, problemas }) {
+  if (soloCargadores || problemas !== 0 || !aviso || aviso.resuelto !== false) return false;
+  return !/taller/i.test(aviso.mensaje ?? '');
+}
+
+/// Cierra `errores/<avisoId>` si el SGDC confirmó el turno. 1 lectura. Devuelve true si lo resolvió.
+export async function resolverAvisoCierre(db, avisoId, confirmadas = 0, { soloCargadores = false, problemas = 0 } = {}) {
+  const ref = db.collection('errores').doc(avisoId);
+  const aviso = (await ref.get()).data();
+  if (!debeResolverCierre(aviso, { soloCargadores, problemas })) return false;
+  await ref.update({
+    resuelto: true, resueltoPor: 'Revisión de turno (SGDC)', resueltoEn: FieldValue.serverTimestamp(),
+    mensaje: `${aviso.mensaje}\n\nConfirmado después con el SGDC: todo cuadra` +
+      `${confirmadas > 0 ? ` (${confirmadas} cargas confirmadas con el cargador)` : ''}.`,
+  });
+  console.log(`Aviso del cierre automático ${avisoId}: resuelto (el SGDC confirmó el turno).`);
+  return true;
+}
+
 /// Problemas de un turno (lista de textos). Exportada para probarla sin Firestore.
 /// [sugerencias]: se le agregan las patentes mal digitadas que la app puede corregir con un toque
 /// ({ pistola, de, a, inicio, kwh, soh, socInicio, socFin }).
@@ -417,6 +438,7 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
         confirmadas: info.confirmadas.length, correcciones: info.correcciones, revisado: FieldValue.serverTimestamp(),
       },
     });
+    if (!soloCargadores && !problemas.length) await resolverAvisoCierre(db, `cierre_${dia}_${t.turno}`, info.confirmadas.length);
     if (!problemas.length && !info.erroresSgdc.length) continue;
     if (!problemas.length) {
       // Solo errores del SGDC: lo anotado está bien; se deja como aviso informativo.
