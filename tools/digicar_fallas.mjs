@@ -4,6 +4,7 @@
 // historial: [ { ppu, tipo, desde, hasta } ], act }. Las horas van en milisegundos.
 
 export const SIN_DATOS_MS = 30 * 60 * 1000; // sin SoC ni posición por más de esto = sin datos
+export const POS_INVALIDA_MS = 15 * 60 * 1000; // posición no válida con el bus encendido: pegado solo si dura más (parpadea bajo la marquesina, 01-12)
 export const HISTORIAL_DIAS = 30;
 export const HISTORIAL_MAX = 300;
 export const ESCRITURA_MIN_MS = 5 * 60 * 1000; // un cambio se escribe como mucho cada 5 min
@@ -23,6 +24,7 @@ const ms = (d) => (d instanceof Date ? d.getTime() : d?.toMillis ? d.toMillis() 
 /// Datos extra (30-11): `posInvalida` (PositionValid false reciente), `encendido`, `geoTerminal` (digiCAR lo ve dentro de
 /// la geocerca del terminal) y `actividadMs` (lastActivityTime). Un bus apagado en el terminal no es falla si su última
 /// actividad es reciente o está en la geocerca. `enTerminal`: SIN_SOC no cuenta (digiCAR congela el SoC mientras carga, 30-11).
+/// Posición no válida con el bus encendido cuenta como GPS_PEGADO solo si la última posición tiene > 15 min (01-12).
 export function clasificarFalla(fila, { ahoraMs, gpsPegado = false, odoPegado = false, posInvalida = false, encendido = null,
   geoTerminal = false, actividadMs = null, enTerminal = false }) {
   const socMs = ms(fila?.socTs);
@@ -35,9 +37,12 @@ export function clasificarFalla(fila, { ahoraMs, gpsPegado = false, odoPegado = 
   }
   if (gpsPegado) return 'GPS_PEGADO';
   if (posInvalida) {
-    // Apagado dentro de la geocerca del terminal: sin fix de GPS es normal. Encendido (anda con la posición mala) = pegado.
+    // Apagado dentro de la geocerca del terminal: sin fix de GPS es normal. Encendido con posición mala > 15 min = pegado.
     if (encendido !== true && geoTerminal) return null;
-    return encendido === true ? 'GPS_PEGADO' : 'SIN_GPS';
+    if (encendido !== true) return 'SIN_GPS';
+    // Encendido: es GPS_PEGADO solo si la última posición tiene más de 15 min (o no hay); si es nueva, solo vale SIN_SOC.
+    if (posMs == null || ahoraMs - posMs > POS_INVALIDA_MS) return 'GPS_PEGADO';
+    return !socOk && !enTerminal ? 'SIN_SOC' : null;
   }
   if (!socOk && !enTerminal) return 'SIN_SOC';
   if (fila.lat == null || posMs == null) return 'SIN_GPS';
