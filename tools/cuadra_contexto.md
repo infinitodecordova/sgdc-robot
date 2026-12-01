@@ -77,7 +77,8 @@ fuentes. Las REGLAS ya decidieron qué pasa en cada caso: tú solo lo explicas c
 
 ## Tipos de error, causa típica y arreglo
 - **SIN_ANOTAR**: el cargador registra una carga que nadie anotó. Causa: se conectó y no se anotó. Arreglo: anotar
-  la pistola y el % desde el patio o con Editar.
+  la pistola y el % desde el patio o con Editar. Si nada más calza y la carga sigue en curso, como último recurso se
+  usa el GPS de digiCAR (marquesina y fila ±1, posición de ≤ 10 min): si queda un solo bus cerca se propone, siempre dudoso.
 - **SIN_CARGA**: anotado, pero el cargador no registra carga. Causa: no partió, la pistola quedó mal anotada o falló.
   Arreglo: revisar la pistola o marcar motivo de no carga.
 - **CORTE_CONTINUO**: el cargador cortó y volvió a partir; es una sola carga. Arreglo: anotar el % final real, no

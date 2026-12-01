@@ -32,6 +32,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { enTerminal, leerBitacora, patioParaEmparejar } from './bitacora.mjs';
+import { cercaDePistola, ubicarGps } from './pistola_gps.mjs';
 import { calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
 import { chile, condicionDe, corteDeCierres, estadoTaller, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
 import { turnoAnterior, ventana } from './cierre_automatico.mjs';
@@ -41,6 +42,7 @@ import { claveIA, esNuevo, explicar as explicarIA, explicarSemana } from './cuad
 const MIN = 60000;
 const SIN_CARGA_MIN = 15; // anotado sin carga en el cargador: se espera esto desde su inicio anotado
 const SIN_ANOTAR_MIN = 15; // carga sin anotar: se espera esto para que el bombero alcance a anotarla
+const GPS_VIGENCIA_MIN = 10; // el GPS de digiCAR solo sirve si es de hace ≤ esto
 const SIN_ANOTAR_PATIO_MIN = 25; // con patente conectada según el patio y aún no anotada: se espera más
 const HORA_MIN = 10; // hora anotada / del patio vs inicio de la carga
 const TOL = 3; // % inicial y final contra el consolidado
@@ -69,7 +71,7 @@ const pc = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(Math.rou
 // ------------------------------------------------------------------ núcleo puro
 
 /// Hallazgos "crudos" (todos abiertos) de lo anotado frente a las demás fuentes.
-export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcAlDia = false, taller = null }) {
+export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcAlDia = false, taller = null, gps = null }) {
   const now = ms(ahora);
   const digicar = bitacora.digicar ?? [];
   const patio = bitacora.patio ?? [];
@@ -118,6 +120,21 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
   const buscaDigicar = (t) => {
     const cand = buses.filter((b) => !PISTOLAS.has(b.coordenada) && enTerminal(digicar, norma(b.ppu ?? b.id), t) === true);
     return cand.length === 1 ? norma(cand[0].ppu ?? cand[0].id) : null;
+  };
+
+  /// Último recurso (solo carga en curso): buses sin pistola anotada, en el terminal, con GPS de ≤ 10 min cerca de la pistola
+  /// (marquesina y fila ±1). Solo vale si queda exactamente uno. Devuelve { ppu, posMs, u } o null.
+  const buscaGps = (s) => {
+    if (!gps || !s.enCurso) return null;
+    const cand = [];
+    for (const b of buses) {
+      const ppu = norma(b.ppu ?? b.id);
+      if (PISTOLAS.has(b.coordenada) || enTerminal(digicar, ppu, s.ini) !== true) continue;
+      const g = gps.get?.(ppu);
+      if (!g || g.posMs == null || now - g.posMs > GPS_VIGENCIA_MIN * MIN || now < g.posMs - MIN) continue;
+      if (cercaDePistola(g.lat, g.lng, s.pistola)) cand.push({ ppu, posMs: g.posMs, u: ubicarGps(g.lat, g.lng) });
+    }
+    return cand.length === 1 ? cand[0] : null;
   };
 
   const multicarga = (ppu, c) => res.cargas.some((s) => s !== c && s.dueno?.ppu === ppu);
@@ -302,6 +319,14 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
         nivel = 'propuesta';
         pr.push(pDigicar(d, s.ini));
         por = 'digiCAR (único bus en el terminal sin carga anotada)';
+      } else {
+        const g = buscaGps(s);
+        if (g) {
+          ppuProp = g.ppu;
+          nivel = 'dudoso'; // nunca se aplica solo: el GPS solo acota (marquesina y fila ±1)
+          pr.push({ fuente: 'digicar', dice: `GPS en marquesina ${g.u.marquesina}, fila ~${g.u.fila}`, hora: g.posMs });
+          por = 'la ubicación GPS (aproximada: marquesina y fila ±1)';
+        }
       }
     }
     agregar({
@@ -466,9 +491,9 @@ export function sinCargaVieja(b, cierreMs) {
 
 /// Núcleo completo: detecta, junta con lo anterior y resume. `previos` y `acciones` son opcionales.
 /// `pistolas` = conteo completo por pistola (va al detalle, lo usa el informe semanal).
-export function revisarCuadra({ buses: busesCrudos, dhemax, sgdc = [], bitacora = {}, ahora, turno, sgdcAlDia = false, previos = {}, acciones = {}, taller = null, cierreMs = null }) {
+export function revisarCuadra({ buses: busesCrudos, dhemax, sgdc = [], bitacora = {}, ahora, turno, sgdcAlDia = false, previos = {}, acciones = {}, taller = null, cierreMs = null, gps = null }) {
   const buses = cierreMs == null ? busesCrudos : busesCrudos.map((b) => sinCargaVieja(b, cierreMs));
-  const crudos = detectar({ buses, dhemax, sgdc, bitacora, ahora, sgdcAlDia, taller });
+  const crudos = detectar({ buses, dhemax, sgdc, bitacora, ahora, sgdcAlDia, taller, gps });
   const hallazgos = fusionar(crudos, previos, acciones, ms(ahora));
   const pistolas = conteoPistolas({ buses, dhemax, sgdc, bitacora });
   return { hallazgos, pistolas, resumen: { ...resumir(hallazgos, { turno, sgdcAlDia }), pistolasProblema: pistolasProblema(pistolas) } };
@@ -639,10 +664,23 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
   } catch (e) {
     console.warn('Cuadra: no se pudo leer el reporte de taller, se salta TALLER:', e.message);
   }
-  const { hallazgos, resumen, pistolas } = revisarCuadra({
+  const revisar = (gps) => revisarCuadra({
     buses: listaBuses, dhemax: nuevas, sgdc: sgdcNuevo, bitacora, ahora, turno, sgdcAlDia,
-    previos: memo.todo?.hallazgos ?? {}, acciones, taller, cierreMs,
+    previos: memo.todo?.hallazgos ?? {}, acciones, taller, cierreMs, gps,
   });
+  let revision = revisar(null);
+  // Último recurso: si queda una carga en curso sin dueño, se lee digicar/flota (1 lectura, solo en ese caso) para usar el GPS.
+  if (nuevas.some((c) => c.enCurso) && Object.values(revision.hallazgos).some((h) => h.tipo === 'SIN_ANOTAR' && h.estado === 'abierto' && !h.ppu)) {
+    try {
+      const flota = (await db.doc('digicar/flota').get()).data()?.buses ?? {};
+      const gps = new Map(Object.entries(flota).filter(([, v]) => v?.lat != null && v?.lng != null && v?.posFecha)
+        .map(([ppu, v]) => [norma(ppu), { lat: v.lat, lng: v.lng, posMs: v.posFecha.toMillis?.() ?? ms(v.posFecha) }]));
+      revision = revisar(gps);
+    } catch (e) {
+      console.warn('Cuadra: no se pudo leer digicar/flota para el GPS, se sigue sin él:', e.message);
+    }
+  }
+  const { hallazgos, resumen, pistolas } = revision;
   let auto = 0;
   if (cfg.auto === true && !probar) {
     const hayQue = Object.values(hallazgos).some((h) => h.estado === 'abierto' && h.nivel === 'seguro' && h.propone);
