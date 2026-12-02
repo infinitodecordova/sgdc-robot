@@ -1,0 +1,448 @@
+// Liberación automática de pistolas en operativo (Marquesinas, estado 6): cierra la reserva cuando es SEGURO.
+//
+// ⚠️ Cuenta APARTE de la lectura (MARQ_ROBOT_USUARIO / MARQ_ROBOT_CLAVE, usuario dedicado del robot). El cliente
+// ClienteLiberar solo puede llamar UNA ruta (RUTAS); marquesinas_sync.mjs sigue siendo solo de lectura.
+// Misma idea que las órdenes a los cargadores (dhemax_comandos.mjs): interruptor, topes persistidos, registro,
+// confirmación y log corto (el log de GitHub Actions es público: solo acción + pistola + PPU + motivo, nunca
+// token, usuario, userId ni nombres).
+//
+// Reglas (decisión del usuario, 02-12; ver decidirLiberacion):
+//   1. estado 6 (operativo) de la página, sin deshabilitar. Con bus o sin bus asignado.
+//   2. desconectada: el cargador (Dhemax, dhemax/hoy.vivo) dice 'Available', en línea (conectado) y sin alarma, con
+//      lectura (`vivoEn`) posterior al fin de la carga. El robot de Dhemax escribe al tiro (máx. 1/min) cada vez que una
+//      pistola se enchufa o desenchufa, así que un vivo sin cambios + robot vivo (config/dhemax.ultimaSync ≤ 12 min,
+//      dhemax/hoy.ok true y sin pausa de login) = estado vigente. Si algo de eso falla → "no se sabe".
+//      El connectorStatus de Marquesinas NO sirve: dice "Disponible" en todos los estados 6 (HAR 02-12: 66 de 66).
+//      Si no se sabe con certeza → no se libera.
+//   3. lleva ≥ MIN_OPERATIVO_MIN min en operativo.
+//   4. con bus: digiCAR lo ubica FUERA de la marquesina (≥ FUERA_MARQUESINA_M de las filas de pistola_gps.mjs) con
+//      una posición válida, posterior al fin de la carga y de ≤ 10 min, sin falla GPS_PEGADO/SIN_DATOS/SIN_GPS.
+//      Salida a servicio (digiCAR/planillón, incluso FTS) se anota en el motivo, pero lo que decide es la posición:
+//      de noche los buses cargados se guardan en el patio fuera de la marquesina, sin salir a servicio.
+//      Sin bus no se mira GPS ni salida.
+//   5. justo antes de mandar se relee estacion/6: mismo estado 6 y misma PPU (o sigue sin PPU).
+//
+// Justo antes de mandar se relee dhemax/hoy y el modo (2 lecturas por liberación real) y se decide de nuevo.
+// Login rechazado: pausa de 1 h persistente (privado/pausa_marqLiberar, pausa_login.mjs) + aviso en `errores`.
+//
+// Interruptor: config/liberarPistolas { modo: 'apagado' | 'simular' | 'activo', ultimas: [...] } (sin documento = apagado).
+// Lecturas de Firestore: solo si hay una candidata (operativa ≥ 4 min): config/liberarPistolas como mucho cada 5 min y,
+// si el modo no es apagado, digicar/flota + digicar/fallas + planillon/hoy + dhemax/hoy como mucho cada 3 min.
+// Peor caso (una candidata sin liberar durante los 20 h de turno): ~20 h × 20 pasadas × 4 + 240 ≈ 1.800 lecturas/día;
+// lo normal son decenas. Escrituras: 2 por liberación (registro + resumen) y 2 más al confirmar, más los topes.
+
+import { esRechazoLogin, guardarPausa, leerPausa } from './pausa_login.mjs';
+import { esErrorDeRed } from './dhemax_api.mjs';
+import { recorteSeguro } from './log_seguro.mjs';
+import { ubicarGps } from './pistola_gps.mjs';
+
+export const BASE = 'http://186.67.130.114:8091/api/v2';
+/// Lista cerrada de rutas de órdenes (método + ruta). El login es aparte (ruta fija, solo para obtener el token).
+export const RUTAS = new Set(['POST marquesinas/puesto/libera']);
+
+export const MIN_OPERATIVO_MIN = 4; // minutos mínimos en operativo (con o sin bus)
+export const POS_MAX_MS = 10 * 60000; // la posición del bus debe ser de hace menos de esto
+export const ROBOT_MAX_MS = 12 * 60000; // el robot de Dhemax late (config/dhemax.ultimaSync) al menos cada 10 min
+const ROBOT_PAUSA = 'marqLiberar'; // clave de la pausa de login (privado/pausa_marqLiberar)
+export const FUERA_MARQUESINA_M = 40; // a esta distancia de las filas el bus ya no está en la marquesina (la marquesina mide ±25 m)
+export const ENTRE_INTENTOS_MS = 10 * 60000; // máximo 1 intento por pistola cada 10 min
+export const MAX_POR_HORA = 15;
+export const LEER_DATOS_MS = 3 * 60000;
+export const LEER_CONFIG_MS = 5 * 60000;
+export const MAX_REGISTRO = 200;
+export const MAX_ULTIMAS = 20;
+export const CONFIRMAR_MS = 3 * 60000; // si en este tiempo no quedó disponible, confirmado = false
+export const PAUSA_LOGIN_MS = 60 * 60000;
+const TEXTO_RED = 'puede haberse enviado: revisa el patio';
+const FALLAS_GPS = new Set(['GPS_PEGADO', 'SIN_DATOS', 'SIN_GPS']);
+
+const ms = (v) => (v?.toMillis ? v.toMillis() : v instanceof Date ? v.getTime() : typeof v === 'number' ? v : null);
+const hora = (t) => new Date(t).toLocaleTimeString('es-CL', { timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit', hour12: false });
+const no = (motivo) => ({ liberar: false, motivo });
+
+/// Decisión pura. Siempre devuelve { liberar, motivo } con un motivo legible.
+///  pistola: { nombre, estado ('operativo'), codigo (6), ppu | null, desde (ms) }
+///  dhemaxVivo: { estado, conectado, error, vivoEn (ms), ok, pausaHasta (ms) | null, robotEn (ms de config/dhemax) } | null
+///  digicarBus: { lat, lng, posFecha (ms), gpsPegado, posInvalida, salidaFecha (ms) | null, flotaActualizado (ms) } | null
+///  fallasBus: { tipo } | null (digicar/fallas.abiertas[ppu]) · planillonBus: { servicio, real, salio? } | null
+export function decidirLiberacion({ pistola, dhemaxVivo = null, digicarBus = null, fallasBus = null, planillonBus = null, ahora }) {
+  if (pistola?.estado !== 'operativo' || pistola?.codigo !== 6) return no('no está en operativo');
+  const enOperativo = ahora - (pistola.desde ?? ahora);
+  if (enOperativo < MIN_OPERATIVO_MIN * 60000) return no(`lleva menos de ${MIN_OPERATIVO_MIN} min en operativo`);
+
+  // 2. Desconectada: solo el cargador lo dice con certeza.
+  const v = dhemaxVivo;
+  const sinSaber = (m) => no(`no se sabe si está desconectado (${m})`);
+  if (!v || !v.estado) return sinSaber('sin dato del cargador');
+  if (v.ok !== true) return sinSaber('Dhemax con falla');
+  if (v.pausaHasta != null && v.pausaHasta > ahora) return sinSaber('Dhemax en pausa');
+  if (v.robotEn == null || ahora - v.robotEn > ROBOT_MAX_MS) return sinSaber('el robot de Dhemax no está al día');
+  if (v.vivoEn == null) return sinSaber('sin hora de la lectura del cargador');
+  if (v.vivoEn < pistola.desde) return sinSaber('dato del cargador anterior al fin de la carga');
+  if (v.conectado !== true) return sinSaber('cargador sin conexión');
+  if (v.error) return sinSaber('alarma del cargador');
+  if (!/^available$/i.test(v.estado)) return no(`sigue enchufado (cargador: ${String(v.estado).replace(/[^\w ]/g, '').slice(0, 20)})`);
+
+  // Sin bus asignado no hay nada más que mirar.
+  if (!pistola.ppu) return { liberar: true, motivo: `ok: sin bus asignado, desconectada, ${Math.floor(enOperativo / 60000)} min en operativo` };
+
+  // 4. Con bus: tiene que estar fuera de la marquesina, con GPS confiable.
+  const b = digicarBus;
+  if (!b) return no('sin dato de digiCAR del bus');
+  const tipo = fallasBus?.tipo;
+  if (b.gpsPegado || tipo === 'GPS_PEGADO') return no('GPS pegado');
+  if (tipo && FALLAS_GPS.has(tipo)) return no(`falla de digiCAR: ${tipo}`);
+  if (b.posInvalida) return no('posición no válida');
+  if (b.lat == null || b.lng == null || b.posFecha == null) return no('sin posición del bus');
+  if (b.flotaActualizado == null || ahora - b.flotaActualizado > POS_MAX_MS) return no('digiCAR atrasado');
+  if (ahora - b.posFecha > POS_MAX_MS) return no('posición del bus vieja (más de 10 min)');
+  if (b.posFecha <= pistola.desde) return no('la posición del bus es anterior al fin de la carga');
+  const u = ubicarGps(b.lat, b.lng, Infinity);
+  const dist = u ? Math.round(u.distM) : null;
+  if (dist == null) return no('no se pudo medir la distancia a la marquesina');
+  if (dist < FUERA_MARQUESINA_M) return no('sigue en la marquesina o pegado a ella');
+
+  // Evidencia extra (solo informa): salida a servicio o FTS.
+  const sal = planillonBus?.real ? planillonBus : planillonBus?.salio?.real ? planillonBus.salio : null;
+  const servicio = sal ? ` · salió ${String(sal.real).slice(0, 5)} ${String(sal.servicio ?? '').slice(0, 14)}` : b.salidaFecha != null && b.salidaFecha > pistola.desde
+    ? ` · salió del terminal ${hora(b.salidaFecha)}` : '';
+  return { liberar: true, motivo: `ok: fuera de la marquesina (${dist} m)${servicio}` };
+}
+
+// ------------------------------------------------------------------ cliente
+
+function claimsJwt(token) {
+  try {
+    return JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString('utf8'));
+  } catch {
+    return {};
+  }
+}
+
+/// Cliente de la única orden. [fetchFn], [ahora] solo para pruebas.
+export class ClienteLiberar {
+  #usuario;
+  #clave;
+  #token = null;
+  #userId = null;
+  #exp = 0;
+
+  constructor({ usuario, clave, fetchFn = fetch, ahora = Date.now, espera = 20000 }) {
+    this.#usuario = usuario;
+    this.#clave = clave;
+    this.fetchFn = fetchFn;
+    this.ahora = ahora;
+    this.espera = espera;
+  }
+
+  async #entrar() {
+    const r = await this.fetchFn(`${BASE}/usuarios/login/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json;charset=utf-8', Accept: 'application/json' },
+      body: JSON.stringify({ username: this.#usuario, password: this.#clave }),
+      signal: AbortSignal.timeout(this.espera),
+    });
+    if (!r.ok) {
+      const e = new Error(`Marquesinas respondió ${r.status} al iniciar sesión (usuario del robot)`);
+      e.rechazo = esRechazoLogin(r.status);
+      throw e;
+    }
+    const j = await r.json();
+    const c = claimsJwt(j?.token);
+    if (!j?.token || c.id == null) throw new Error('Marquesinas no devolvió un token válido (usuario del robot)');
+    this.#token = j.token;
+    this.#userId = c.id;
+    this.#exp = typeof c.exp === 'number' ? c.exp * 1000 : this.ahora() + 3600000;
+  }
+
+  /// Entra de nuevo si no hay token o vence en menos de 5 min (el JWT dura ~2 h).
+  async #sesion() {
+    if (!this.#token || this.#exp - this.ahora() < 5 * 60000) await this.#entrar();
+  }
+
+  async #post(ruta, cuerpo) {
+    return this.fetchFn(`${BASE}/${ruta}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json;charset=utf-8', Accept: 'application/json', authorization: `Bearer ${this.#token}` },
+      body: JSON.stringify(cuerpo),
+      signal: AbortSignal.timeout(this.espera),
+    });
+  }
+
+  /// Único camino a la página: método + ruta tienen que estar en RUTAS. Devuelve el JSON de la respuesta.
+  async enviar(metodo, ruta, cuerpo) {
+    if (!RUTAS.has(`${metodo} ${ruta}`)) throw new Error('Ruta no permitida en el cliente de liberación');
+    await this.#sesion();
+    let r = await this.#post(ruta, cuerpo);
+    if (r.status === 401 || r.status === 403) {
+      await this.#entrar();
+      r = await this.#post(ruta, cuerpo);
+    }
+    if (!r.ok) throw new Error(`Marquesinas respondió ${r.status}`);
+    try {
+      return await r.json();
+    } catch {
+      throw new Error('Marquesinas no mandó una respuesta válida');
+    }
+  }
+
+  /// Cierra la reserva de la pistola (puestoId = id de la pistola en estacion/6). Devuelve el mensaje o lanza error.
+  async liberar(puestoId) {
+    if (!Number.isInteger(puestoId) || puestoId <= 0) throw new Error('puesto no válido');
+    await this.#sesion();
+    const j = await this.enviar('POST', 'marquesinas/puesto/libera', { puestoId, userId: this.#userId });
+    if (typeof j?.msg !== 'string' || !/cerrado la reserva/i.test(j.msg)) {
+      // El log es público: solo "respuesta inesperada" + código HTTP; el texto del servidor va al registro privado.
+      throw Object.assign(new Error('respuesta inesperada (HTTP 200)'), { detalle: recorteSeguro(j?.msg ?? '', 60) });
+    }
+    return 'liberada';
+  }
+}
+
+// ------------------------------------------------------------------ orquestador
+
+const textoError = (e) => (esErrorDeRed(e) || e?.name === 'TimeoutError' ? TEXTO_RED : recorteSeguro(e?.message ?? 'error', 80));
+
+export class Liberador {
+  /// [db] Firestore (Admin). [cliente] solo para pruebas. Sin usuario o clave del robot no hace nada.
+  constructor({ db, usuario, clave, cliente = null, log = console.log, ahora = () => Date.now(), FS = null }) {
+    this.db = db;
+    this.FS = FS; // firebase-admin/firestore (se importa al necesitarlo si no viene)
+    this.log = log;
+    this.ahora = ahora;
+    this.activo = !!usuario && !!clave;
+    this.cliente = this.activo ? cliente ?? new ClienteLiberar({ usuario, clave, ahora }) : null;
+    this.vistos = new Map(); // pistola → { ppu, desde }: desde cuándo está operativa con esa ppu
+    this.modo = null; // { valor, en }
+    this.datos = null; // { en, ... }
+    this.ultimoMotivo = new Map();
+    this.simuladas = new Set();
+    this.pendientes = []; // liberaciones por confirmar
+    this.pausadoHasta = 0;
+    this.pausaLeida = 0; // cuándo se leyó la pausa persistente
+    if (!this.activo) log('Marquesinas liberar: sin usuario del robot: liberación apagada.');
+  }
+
+  async paso({ pistolas, buses = {}, ids = {}, releer }) {
+    if (!this.activo) return;
+    const ahora = this.ahora();
+    await this.#confirmar(pistolas, ahora);
+    if (ahora < this.pausadoHasta) return;
+
+    // Candidatas: operativas (estado 6, no deshabilitadas) hace ≥ MIN_OPERATIVO_MIN min, con o sin bus.
+    const candidatas = [];
+    const vigentes = new Set();
+    for (const [nombre, p] of Object.entries(pistolas)) {
+      if (p.estado !== 'operativo' || p.codigo !== 6 || p.bloqueada) continue;
+      vigentes.add(nombre);
+      const ppu = p.ppu ?? null;
+      let v = this.vistos.get(nombre);
+      if (!v || v.ppu !== ppu) {
+        const b = ppu ? buses[ppu] : null;
+        v = { ppu, desde: b?.pistola === nombre && b.desde ? b.desde : ahora };
+        this.vistos.set(nombre, v);
+      }
+      if (ahora - v.desde >= MIN_OPERATIVO_MIN * 60000) candidatas.push({ nombre, ppu, desde: v.desde, codigo: 6, estado: 'operativo' });
+    }
+    for (const n of [...this.vistos.keys()]) {
+      if (vigentes.has(n)) continue;
+      this.vistos.delete(n);
+      for (const k of [...this.simuladas]) if (k.startsWith(`${n}|`)) this.simuladas.delete(k);
+    }
+    if (!candidatas.length) return;
+
+    try {
+      const modo = await this.#leerModo(ahora);
+      if (modo !== 'simular' && modo !== 'activo') return;
+      if (modo === 'activo' && ahora - this.pausaLeida >= LEER_CONFIG_MS) {
+        this.pausaLeida = ahora;
+        const p = await leerPausa(this.db, ROBOT_PAUSA, ahora);
+        if (p) this.pausadoHasta = p;
+        if (p) return;
+      }
+      const datos = await this.#leerDatos(ahora);
+      for (const c of candidatas) await this.#una(c, modo, datos, ids, releer, ahora);
+    } catch (e) {
+      this.log(`Marquesinas liberar: falló (${recorteSeguro(e?.message, 80)})`);
+    }
+  }
+
+  async #leerModo(ahora) {
+    if (!this.modo || ahora - this.modo.en >= LEER_CONFIG_MS) {
+      const d = (await this.db.doc('config/liberarPistolas').get()).data();
+      this.modo = { valor: ['simular', 'activo'].includes(d?.modo) ? d.modo : 'apagado', en: ahora };
+    }
+    return this.modo.valor;
+  }
+
+  async #leerDatos(ahora) {
+    if (this.datos && ahora - this.datos.en < LEER_DATOS_MS) return this.datos;
+    const leer = async (p) => (await this.db.doc(p).get()).data() ?? {};
+    const [flota, fallas, planillon, dhemax, dhemaxRobot] = await Promise.all(
+      ['digicar/flota', 'digicar/fallas', 'planillon/hoy', 'dhemax/hoy', 'config/dhemax'].map(leer),
+    );
+    this.datos = { en: ahora, flota, fallas, planillon, dhemax, dhemaxRobot };
+    return this.datos;
+  }
+
+  #entradas(c, datos) {
+    const f = c.ppu ? datos.flota.buses?.[c.ppu] : null;
+    const v = datos.dhemax.vivo?.[c.nombre];
+    return {
+      pistola: c,
+      dhemaxVivo: v ? {
+        estado: v.estado ?? null, conectado: v.conectado, error: v.error ?? null, vivoEn: ms(datos.dhemax.vivoEn),
+        ok: datos.dhemax.ok, pausaHasta: ms(datos.dhemax.pausaHasta),
+        robotEn: datos.dhemaxRobot?.ok === false ? null : ms(datos.dhemaxRobot?.ultimaSync),
+      } : null,
+      digicarBus: f ? {
+        lat: f.lat ?? null, lng: f.lng ?? null, posFecha: ms(f.posFecha), gpsPegado: f.gpsPegado === true,
+        posInvalida: f.posInvalida === true, salidaFecha: ms(f.salida?.fecha), flotaActualizado: ms(datos.flota.actualizado),
+      } : null,
+      fallasBus: c.ppu ? datos.fallas.abiertas?.[c.ppu] ?? null : null,
+      planillonBus: c.ppu ? datos.planillon.buses?.[c.ppu] ?? null : null,
+    };
+  }
+
+  /// Una sola vez por cambio de motivo (el log es público y no queremos una línea cada 3 min).
+  #anotarNo(c, motivo) {
+    if (this.ultimoMotivo.get(c.nombre) === motivo) return;
+    this.ultimoMotivo.set(c.nombre, motivo);
+    this.log(`Marquesinas liberar: ${c.nombre}${c.ppu ? ` ${c.ppu}` : ''} → no (${motivo})`);
+  }
+
+  async #una(c, modo, datos, ids, releer, ahora) {
+    const d = decidirLiberacion({ ...this.#entradas(c, datos), ahora });
+    if (!d.liberar) return this.#anotarNo(c, d.motivo);
+    this.ultimoMotivo.delete(c.nombre);
+    const quien = `${c.nombre}${c.ppu ? ` ${c.ppu}` : ''}`;
+
+    if (modo === 'simular') {
+      const clave = `${c.nombre}|${c.ppu}|${c.desde}`;
+      if (this.simuladas.has(clave)) return;
+      this.simuladas.add(clave);
+      this.log(`Marquesinas liberar: ${quien} → simulada (${d.motivo})`);
+      await this.#registrarSeguro({ pistola: c.nombre, ppu: c.ppu, en: ahora, modo, resultado: 'simulada', motivo: d.motivo });
+      return;
+    }
+
+    // Modo activo: relectura justo antes de mandar.
+    let id = ids[c.nombre];
+    const r = await releer();
+    const p2 = r?.pistolas?.[c.nombre];
+    if (!(p2 && p2.estado === 'operativo' && p2.codigo === 6 && (p2.ppu ?? null) === (c.ppu ?? null) && !p2.bloqueada)) {
+      return this.#anotarNo(c, 'cambió justo antes de mandar');
+    }
+    id = r.ids?.[c.nombre] ?? id;
+    if (!Number.isInteger(id)) return this.#anotarNo(c, 'sin id de la pistola');
+
+    // Última comprobación: el modo sigue activo y el cargador sigue diciendo "desconectada" (lecturas nuevas).
+    const [cfg, dhemaxNuevo] = await Promise.all(
+      ['config/liberarPistolas', 'dhemax/hoy'].map(async (p) => (await this.db.doc(p).get()).data() ?? {}),
+    );
+    this.modo = { valor: ['simular', 'activo'].includes(cfg.modo) ? cfg.modo : 'apagado', en: ahora };
+    if (cfg.modo !== 'activo') return this.#anotarNo(c, 'el modo ya no es activo');
+    const d2 = decidirLiberacion({ ...this.#entradas(c, { ...datos, dhemax: dhemaxNuevo }), ahora: this.ahora() });
+    if (!d2.liberar) return this.#anotarNo(c, `cambió justo antes de mandar: ${d2.motivo}`);
+
+    const tope = await this.#topes(c.nombre, ahora);
+    if (!tope.ok) return this.#anotarNo(c, tope.motivo);
+
+    let resultado = 'liberada';
+    let motivo = d.motivo;
+    let motivoPrivado = null;
+    try {
+      await this.cliente.liberar(id);
+    } catch (e) {
+      resultado = 'error';
+      motivo = textoError(e);
+      if (e?.detalle) motivoPrivado = `${motivo} · ${e.detalle}`;
+      if (e?.rechazo) {
+        this.pausadoHasta = ahora + PAUSA_LOGIN_MS;
+        motivo = 'login del robot rechazado: pausa de 1 h';
+        await this.#pausarPorLogin();
+      }
+    }
+    // Primero el log: una liberación real nunca queda sin él, aunque falle el registro.
+    this.log(`Marquesinas liberar: ${quien} → ${resultado}${resultado === 'error' ? ` (${motivo})` : ''}`);
+    if (resultado === 'liberada') this.pendientes.push({ nombre: c.nombre, ppu: c.ppu, en: ahora });
+    await this.#registrarSeguro({ pistola: c.nombre, ppu: c.ppu, en: ahora, modo, resultado, motivo: motivoPrivado ?? motivo });
+  }
+
+  /// Pausa de 1 h persistente (sobrevive a una corrida nueva) y un aviso en `errores`. No lanza.
+  async #pausarPorLogin() {
+    try {
+      const FS = this.FS ?? await import('firebase-admin/firestore');
+      await guardarPausa(this.db, ROBOT_PAUSA, FS, this.ahora());
+      const dia = new Date(this.ahora()).toLocaleDateString('sv-SE', { timeZone: 'America/Santiago' }).replace(/-/g, '');
+      await this.db.doc(`errores/${dia}_robot_marq_liberar`).set({
+        origen: 'robot liberar pistolas', donde: 'GitHub Actions · sgdc-robot',
+        mensaje: 'Marquesinas rechazó el login del usuario del robot de liberación; pausa de 1 h.',
+        plataforma: 'GitHub', ultima: FS.FieldValue.serverTimestamp(), ultimoUsuario: 'robot', resuelto: false,
+      }, { merge: true });
+    } catch (e) {
+      this.log(`Marquesinas liberar: no pude dejar la pausa (${recorteSeguro(e?.message, 80)})`);
+    }
+  }
+
+  async #registrarSeguro(entrada) {
+    try {
+      await this.#registrar(entrada);
+    } catch (e) {
+      this.log(`Marquesinas liberar: no pude anotar el registro (${recorteSeguro(e?.message, 80)})`);
+    }
+  }
+
+  /// Topes persistidos (privado/marqLiberarTopes): 1 intento por pistola cada 10 min y MAX_POR_HORA por hora.
+  async #topes(nombre, ahora) {
+    const ref = this.db.doc('privado/marqLiberarTopes');
+    return this.db.runTransaction(async (tx) => {
+      const t = (await tx.get(ref)).data() ?? {};
+      const recientes = (t.recientes ?? []).filter((x) => ahora - x < 3600000);
+      const porPistola = Object.fromEntries(Object.entries(t.porPistola ?? {}).filter(([, x]) => ahora - x < 3600000));
+      if (recientes.length >= MAX_POR_HORA) return { ok: false, motivo: `tope de ${MAX_POR_HORA} liberaciones por hora` };
+      if (porPistola[nombre] != null && ahora - porPistola[nombre] < ENTRE_INTENTOS_MS) {
+        return { ok: false, motivo: 'tope: 1 intento por pistola cada 10 min' };
+      }
+      tx.set(ref, { porPistola: { ...porPistola, [nombre]: ahora }, recientes: [...recientes, ahora] });
+      return { ok: true };
+    });
+  }
+
+  /// Agrega (o cambia) entradas del registro (privado/marqLiberaciones, 200) y deja las últimas 20 en el resumen del admin.
+  async #guardar(cambiar) {
+    const ref = this.db.doc('privado/marqLiberaciones');
+    const items = await this.db.runTransaction(async (tx) => {
+      const lista = cambiar([...((await tx.get(ref)).data()?.items ?? [])]).slice(-MAX_REGISTRO);
+      tx.set(ref, { items: lista });
+      return lista;
+    });
+    await this.db.doc('config/liberarPistolas').set({ ultimas: items.slice(-MAX_ULTIMAS).reverse() }, { merge: true });
+  }
+
+  #registrar(entrada) {
+    return this.#guardar((l) => [...l, entrada]);
+  }
+
+  /// En las lecturas siguientes la pistola debe quedar disponible (estado 1) → confirmado.
+  async #confirmar(pistolas, ahora) {
+    if (!this.pendientes.length) return;
+    const resueltas = [];
+    for (const p of this.pendientes) {
+      const x = pistolas[p.nombre];
+      if (x && x.codigo === 1) resueltas.push({ ...p, confirmado: true });
+      else if (ahora - p.en > CONFIRMAR_MS) resueltas.push({ ...p, confirmado: false });
+    }
+    if (!resueltas.length) return;
+    this.pendientes = this.pendientes.filter((p) => !resueltas.some((r) => r.nombre === p.nombre && r.en === p.en));
+    try {
+      await this.#guardar((lista) => lista.map((e) => {
+        const r = resueltas.find((y) => y.nombre === e.pistola && y.en === e.en);
+        return r ? { ...e, confirmado: r.confirmado } : e;
+      }));
+      for (const r of resueltas) this.log(`Marquesinas liberar: ${r.nombre}${r.ppu ? ` ${r.ppu}` : ''} → ${r.confirmado ? 'confirmada (quedó disponible)' : 'no se confirmó'}`);
+    } catch (e) {
+      this.log(`Marquesinas liberar: no pude anotar la confirmación (${recorteSeguro(e?.message, 80)})`);
+    }
+  }
+}

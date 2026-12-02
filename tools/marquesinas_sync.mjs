@@ -18,6 +18,10 @@
 //                                                            loop de 3 min, aunque sea fuera de horario
 // Ver los datos crudos de algunas pistolas (para ajustar estados que no calzan con la página):
 //   node marquesinas_sync.mjs --probar --crudo A5-L,A6-L,B11-R
+//
+// Liberación automática de pistolas en operativo (marquesinas_liberar.mjs): con MARQ_ROBOT_USUARIO y MARQ_ROBOT_CLAVE
+// (usuario aparte del robot) y config/liberarPistolas.modo = 'simular' | 'activo'. Después de cada lectura mira si hay
+// una pistola operativa candidata; sin ellas no hace nada ni lee Firestore. Nunca corre con --probar.
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +29,7 @@ import readline from 'node:readline';
 import { recorteSeguro } from './log_seguro.mjs';
 import { Bitacora } from './bitacora.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
+import { Liberador } from './marquesinas_liberar.mjs';
 
 const BASE = 'http://186.67.130.114:8091/api/v2';
 const TERMINAL = 6; // Camilo Henríquez
@@ -110,7 +115,7 @@ class ErrorHttp extends Error {
   }
 }
 
-/// Una lectura de la página: { pistolas, buses } (sin desde/ritmo todavía).
+/// Una lectura de la página: { pistolas, buses, ids } (sin desde/ritmo todavía).
 async function leerPistolas(token, crudo = []) {
   const r = await pedir(`${BASE}/marquesinas/estacion/${TERMINAL}`, {
     headers: { Accept: 'application/json', authorization: `Bearer ${token}` },
@@ -138,6 +143,7 @@ async function leerPistolas(token, crudo = []) {
 
   const pistolas = {};
   const buses = {};
+  const ids = {}; // id de cada pistola en la página (lo pide la liberación); no se guarda en Firestore
   for (const m of j.marquesinas ?? []) {
     for (const c of m.cargadores ?? []) {
       for (const p of c.pistolas ?? []) {
@@ -160,11 +166,12 @@ async function leerPistolas(token, crudo = []) {
           codigo: p.estado ?? null, // código original de la página, por si hay que ajustar
         };
         pistolas[p.nombre] = dato;
+        if (Number.isInteger(p.id)) ids[p.nombre] = p.id;
         if (ppu) buses[ppu] = { pistola: p.nombre, ...dato };
       }
     }
   }
-  return { pistolas, buses };
+  return { pistolas, buses, ids };
 }
 
 // ------------------------------------------------------------------ desde / ritmo / curva
@@ -401,6 +408,10 @@ export async function correrMarquesinas({
   let rechazosLogin = 0; // rechazos de credenciales seguidos (pausa de 1 h al tercero)
   let fallosLectura = 0;
   let n = 0;
+  // Liberación de pistolas operativas: solo escribiendo (nunca con --probar); sin usuario del robot no hace nada.
+  const liberador = escribe
+    ? new Liberador({ db, usuario: process.env.MARQ_ROBOT_USUARIO ?? '', clave: process.env.MARQ_ROBOT_CLAVE ?? '' })
+    : null;
   // Bitácora del turno (privado/bitacora_*_patio): cuenta aparte del tope de escrituras del estado en vivo.
   const bitacora = new Bitacora({ db: escribe ? db : null, tipo: 'patio', anotarError: (e) => anotarError(db, e), escala });
   await bitacora.iniciar();
@@ -512,6 +523,8 @@ export async function correrMarquesinas({
       }
 
       if (Date.now() - ultimaCurva >= T.curva) await guardarCurva('cada 10 min');
+      // Liberación (cuenta aparte de las escrituras de arriba; nunca lanza).
+      if (liberador) await liberador.paso({ pistolas, buses, ids: lectura.ids, releer: () => leerPistolas(token) });
     } catch (e) {
       let fatal;
       if (e.login) {

@@ -34,7 +34,8 @@ export function puntoFila(marquesina, fila) {
 }
 
 /// { marquesina, fila, distM } de la fila más cercana (tras restar el desfase de cada marquesina); null si queda a > 25 m de todo.
-export function ubicarGps(lat, lng) {
+/// [maxM] cambia ese límite (Infinity = siempre devuelve la fila más cercana, para medir qué tan lejos está).
+export function ubicarGps(lat, lng, maxM = MAX_M) {
   if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
   const p = aMetros(lat, lng);
   let mejor = null;
@@ -47,7 +48,7 @@ export function ubicarGps(lat, lng) {
       if (!mejor || d < mejor.distM) mejor = { marquesina: m, fila: f, distM: d };
     }
   }
-  return mejor && mejor.distM <= MAX_M ? mejor : null;
+  return mejor && mejor.distM <= maxM ? mejor : null;
 }
 
 /// ¿El GPS cae en la marquesina de esa pistola y a ±1 fila?

@@ -3,7 +3,8 @@
 # (08:15–18:15 y 21:45–07:45, hora de Chile). Fuera de horario sale al tiro sin leer nada,
 # salvo que lo lance el botón "Iniciar turno" (turno=true): lee desde ya y encadena hasta la ventana.
 # Respaldo: el vigilante del SGDC (sgdc.yml) lo lanza si en horario no está corriendo.
-# Secretos: FIREBASE_SERVICE_ACCOUNT, MARQ_USUARIO y MARQ_CLAVE.
+# Secretos: FIREBASE_SERVICE_ACCOUNT, MARQ_USUARIO y MARQ_CLAVE; opcionales MARQ_ROBOT_USUARIO y MARQ_ROBOT_CLAVE
+# (usuario aparte para cerrar reservas de pistolas operativas; sin ellos esa función no hace nada).
 name: Patio en vivo (marquesinas)
 
 on:
@@ -67,6 +68,8 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           MARQ_USUARIO: ${{ secrets.MARQ_USUARIO }}
           MARQ_CLAVE: ${{ secrets.MARQ_CLAVE }}
+          MARQ_ROBOT_USUARIO: ${{ secrets.MARQ_ROBOT_USUARIO }}
+          MARQ_ROBOT_CLAVE: ${{ secrets.MARQ_ROBOT_CLAVE }}
         timeout-minutes: 60
         run: node marquesinas_sync.mjs --loop --cada 30 ${{ steps.horario.outputs.antes == '1' && '--siempre' || '' }}
       # El cron de GitHub se atrasa o se salta pasadas: si sigue el turno, la corrida deja pedida

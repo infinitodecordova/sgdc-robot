@@ -10,12 +10,19 @@
 //   - en vivo (lineasTerminal) en cada pasada (cada 60 s);
 //   - informe de cargas del día de turno de ayer y de hoy cada 5 pasadas (24-11: las cargas aparecen ya en curso,
 //     con fin = última lectura del medidor, cada ~5 min, y sf/kwh subiendo hasta que terminan).
-// Escribe dhemax/hoy (nadie lo lee: es respaldo) solo si hay cargas nuevas, máximo 1 vez cada 5 min, más un
-// control cada 30 min con el vivo. El vivo y el avance de las cargas en curso no cuentan como cambio.
+// Escribe dhemax/hoy solo si hay cargas nuevas (máximo 1 vez cada 5 min), si una pistola cambia de libre a enchufada
+// o de enchufada a libre (estado Available↔otro, o conectado true↔false; máximo 1 vez por minuto, 02-12: el robot del
+// patio lo usa para liberar rápido una pistola en operativo, marquesinas_liberar.mjs) y un control cada 30 min.
+// El avance de SoC/kW y las cargas en curso no cuentan como cambio; solo esas transiciones.
+// Escrituras extra: ~1 por enchufar y ~1 por desenchufar cada bus, unas 200 por día (1-2 cargas por bus y turno).
+// `vivoEn` (ms) = hora real de la última lectura buena del vivo. Si la lectura falla (o el login es rechazado) las
+// escrituras NO tocan `vivo` ni `vivoEn` (merge), así nadie toma un vivo viejo por nuevo. El vivo de una corrida
+// anterior tampoco cuenta como lectura nueva.
 // dhemax/hoy = { actualizado, ok, error, dias, cargas: { tr: {...} }, vivo: { pistola: {...} }, medicion }
 // Además un control chico en config/dhemax (lo escucha la app para la tira de robots, sin leer dhemax/hoy):
 // { ultimaSync, ok, error, cargando, cargas, medicion: {atraso, intervalo, enCurso, n},
-//   vivo: { pistola: { soc, dato (ms), si (% inicial real de la carga en curso) } } (solo las que están cargando) },
+//   vivo: { pistola: { soc, dato (ms), si (% inicial real de la carga en curso) } } (solo las que están cargando;
+//   dhemax/hoy.vivo en cambio guarda las 26 pistolas, con estado, error, soc, kw, dato y conectado) },
 // cada 10 min, si cambia ok o, si cambió el % de alguna que carga, máximo 1 vez cada 3 min.
 // Medición (primeros días, para decidir el ritmo): cuántos minutos después de terminar aparece cada carga
 // (`ap` = cuándo la vio el robot por primera vez), si aparecen en curso, y cada cuánto cambia el dato en vivo.
@@ -39,12 +46,47 @@ import { corregirInicialDhemax, siConfiable } from './dhemax_inicial.mjs';
 import { escucharComandos } from './dhemax_comandos.mjs';
 
 const ESCRIBIR_MS = 5 * 60000; // dhemax/hoy: máximo 1 escritura cada 5 min (cargas nuevas)
+const TRANSICION_MS = 60000; // dhemax/hoy por enchufar/desenchufar: máximo 1 por minuto
 const GUARDAR_MS = 30 * 60000; // dhemax/hoy: control con el vivo aunque no haya cargas nuevas
 const CONTROL_MS = 10 * 60000; // config/dhemax (lo escucha la app)
 const VIVO_MS = 3 * 60000; // config/dhemax con el % en vivo: máximo 1 cada 3 min (como el SoC de digiCAR)
 const AVISO_MS = 60 * 60000; // aviso en ERRORES máximo 1 por hora
 const PAUSA_LOGIN_MS = 60 * 60000;
 const INFORME_CADA = 5; // el informe (≈100 kB por día) cada 5 pasadas
+
+const esDisponible = (x) => /^available$/i.test(x?.estado ?? '');
+// Enchufada = el cargador informa un estado distinto de Available (Preparing, Charging, Finishing, Suspended…).
+const enchufada = (x) => !!x?.estado && !esDisponible(x);
+
+/// Pistolas que pasaron de enchufadas a desenchufadas (→ Available, o conectado true→false) entre el vivo guardado
+/// y el nuevo. Pistola nueva (sin vivo guardado) no cuenta.
+export function desconexiones(vivoGuardado, vivoNuevo) {
+  return Object.entries(vivoNuevo ?? {}).filter(([p, n]) => {
+    const a = vivoGuardado?.[p];
+    return !!a && !!n && ((enchufada(a) && !enchufada(n)) || (a.conectado === true && n.conectado === false));
+  }).map(([p]) => p);
+}
+
+/// Pistolas que pasaron de libres a enchufadas (Available → otro estado, o conectado false→true).
+export function conexiones(vivoGuardado, vivoNuevo) {
+  return Object.entries(vivoNuevo ?? {}).filter(([p, n]) => {
+    const a = vivoGuardado?.[p];
+    return !!a && !!n && ((!enchufada(a) && enchufada(n)) || (a.conectado === false && n.conectado === true));
+  }).map(([p]) => p);
+}
+
+/// Pistolas con bus enchufado según el cargador en línea: estado ≠ Available y conectado === true. `desde` (ms) se
+/// conserva de la pasada anterior mientras siga enchufada y es `ahora` al enchufar. Devuelve { "B11-L": { desde, estado } }.
+export function enchufadasDe(vivo, previas, ahora) {
+  const r = {};
+  for (const p of Object.keys(vivo ?? {}).sort()) {
+    const x = vivo[p];
+    if (!x || x.conectado !== true || !enchufada(x)) continue;
+    const d = previas?.[p]?.desde;
+    r[p] = { desde: typeof d === 'number' ? d : ahora, estado: String(x.estado) };
+  }
+  return r;
+}
 
 const hm = (d) => (d ? new Date(d).toLocaleTimeString('es-CL', { timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit' }) : '—');
 const aMs = (t) => (t?.toMillis ? t.toMillis() : typeof t === 'number' ? t : null);
@@ -126,6 +168,8 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
   let enCurso = previo.medicion?.enCurso ?? 0;
   let escrito = firma(cargas);
   let ultimaEscritura = aMs(previo.actualizado) ?? 0;
+  let ultimaTransicion = 0; // última escritura por enchufar/desenchufar (ms)
+  let vivoGuardado = { ...(previo.vivo ?? {}) }; // el vivo que quedó en dhemax/hoy
   let ultimoAviso = aMs(previo.avisoError) ?? 0;
   let primeraVez = Object.keys(cargas).length === 0; // sin historial: lo que ya está no cuenta como "nuevo"
   const respaldoSgdc = {}; // { reviso, ultimo }: última revisión y último lanzamiento del vigilante SGDC
@@ -135,6 +179,10 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
   let ultimoControl = 0;
   let okControl = null;
   let vivoControl = null;
+  let enchufadasPrev = {}; // enchufadas de la última lectura buena (conserva `desde`)
+  if (escribe) {
+    try { enchufadasPrev = (await db.doc('config/dhemax').get()).data()?.enchufadas ?? {}; } catch { /* sin previas */ }
+  }
   const control = async (datos) => {
     if (!escribe) return;
     await db.doc('config/dhemax').set({ ...datos, ultimaSync: FS.FieldValue.serverTimestamp() });
@@ -156,6 +204,7 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
 
   for (;;) {
     const ahora = new Date();
+    let vivoFresco = false; // ¿esta pasada leyó bien el vivo?
     try {
       // En vivo, en cada pasada.
       const v = await s.enVivo();
@@ -170,6 +219,7 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
       }
       vivo = nuevoVivo;
       vivoLeido = Date.now();
+      vivoFresco = true;
       const cargando = Object.entries(vivo).filter(([, x]) => /charg/i.test(x.estado ?? ''));
 
       // Informe de cargas cada INFORME_CADA pasadas (y siempre en la primera).
@@ -242,6 +292,15 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
     const desde = Date.now() - ultimaEscritura;
     const motivo = cambiadas > 0 && desde >= ESCRIBIR_MS ? `${cambiadas} cargas nuevas o terminadas`
       : desde >= GUARDAR_MS ? 'control' : null;
+    let motivoFinal = motivo;
+    if (!motivoFinal && vivoFresco && Date.now() - ultimaTransicion >= TRANSICION_MS) {
+      const [des, con] = [desconexiones(vivoGuardado, vivo), conexiones(vivoGuardado, vivo)];
+      if (des.length || con.length) {
+        motivoFinal = [des.length ? `desconectó ${des.join(', ')}` : '', con.length ? `enchufó ${con.join(', ')}` : '']
+          .filter(Boolean).join(' · ');
+        ultimaTransicion = Date.now();
+      }
+    }
     const medicion = {
       atrasos: atrasos.slice(-200),
       intervalos: intervalos.slice(-200),
@@ -249,13 +308,16 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
       atrasoMediano: mediana(atrasos),
       intervaloMediano: mediana(intervalos),
     };
-    if (motivo) {
+    if (motivoFinal) {
       if (escribe) {
-        await ref.set({
-          ok, error, dias: [ayer(ahora), diaChile(ahora)], cargas, vivo, medicion,
+        const base = {
+          ok, error, dias: [ayer(ahora), diaChile(ahora)], cargas, medicion,
           avisoError: ultimoAviso ? FS.Timestamp.fromMillis(ultimoAviso) : null,
           pausaHasta: null, actualizado: FS.FieldValue.serverTimestamp(),
-        });
+        };
+        // Sin lectura buena del vivo en esta pasada: no se reescribe el vivo viejo como si fuera nuevo.
+        if (vivoFresco) await ref.set({ ...base, vivo, vivoEn: vivoLeido });
+        else await ref.set(base, { merge: true });
         escrituras++;
       }
       if (!escribe && cambiadas > 0 && cambiadas < 30) {
@@ -266,13 +328,14 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
         }
       }
       escrito = ahoraFirma;
+      if (vivoFresco) vivoGuardado = vivo;
       ultimaEscritura = Date.now();
-      console.log(`   ${escribe ? 'guardado' : '(probar: no guarda)'} dhemax/hoy (${motivo}) · ` +
+      console.log(`   ${escribe ? 'guardado' : '(probar: no guarda)'} dhemax/hoy (${motivoFinal}) · ` +
         `aparecen ${medicion.atrasoMediano ?? '—'} min después de terminar (mediana de ${atrasos.length}) · ` +
         `en curso: ${enCurso} · dato en vivo cada ${medicion.intervaloMediano ?? '—'} s (mediana de ${intervalos.length})`);
     }
 
-    // Control chico para la app: cada 10 min, si cambió ok o (máx. 1 cada 3 min) si cambió el % de las que cargan.
+    // Control chico para la app (con `enchufadas`: pistolas con bus enchufado, para el aviso de reserva): cada 10 min, si cambió ok o (máx. 1 cada 3 min) si cambió el % de las que cargan.
     // % inicial real de la carga en curso de cada pistola (del informe): el patio muestra 95/100 falso al conectar,
     // Dhemax no. Es la última carga de esa pistola con lectura reciente (< 10 min), si Dhemax la registró a tiempo
     // (registrada tarde, su inicial es de cuando ya iba avanzada: ver siConfiable).
@@ -285,12 +348,16 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
       .filter(([, x]) => /charg/i.test(x?.estado ?? '') && x.soc != null && x.soc > 0)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([p, x]) => [p, { soc: x.soc, dato: x.dato, si: inicialEnCurso(p) }]));
-    const firmaVivo = JSON.stringify(Object.entries(vivoApp).map(([p, x]) => [p, x.soc, x.si]));
+    // Con la pasada fallida no se reescriben enchufadas viejas (se manda vacío; la app tampoco confía si ok=false).
+    const enchufadas = vivoFresco ? enchufadasDe(vivo, enchufadasPrev, vivoLeido) : {};
+    if (vivoFresco) enchufadasPrev = enchufadas;
+    const firmaVivo = JSON.stringify([Object.entries(vivoApp).map(([p, x]) => [p, x.soc, x.si]),
+      Object.entries(enchufadas).map(([p, x]) => [p, x.estado])]);
     const desdeControl = Date.now() - ultimoControl;
     if (desdeControl >= CONTROL_MS || okControl !== ok || (firmaVivo !== vivoControl && desdeControl >= VIVO_MS)) {
       vivoControl = firmaVivo;
       await control({
-        ok, error, vivo: vivoApp,
+        ok, error, vivo: vivoApp, enchufadas,
         cargando: Object.values(vivo).filter((x) => /charg/i.test(x?.estado ?? '')).length,
         cargas: Object.keys(cargas).length,
         medicion: { atraso: medicion.atrasoMediano, intervalo: medicion.intervaloMediano, enCurso, n: atrasos.length },
