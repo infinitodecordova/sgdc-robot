@@ -10,7 +10,9 @@
 // respuesta, en }. Interruptor: config/dhemaxComandos.activo (false o sin documento = todo rechazado).
 // Antes de mandar mira el estado en vivo de la pistola (detener exige cargando; iniciar exige que no cargue y que
 // haya un bus enchufado) y después confirma con las 1–2 pasadas siguientes (`confirmado`). Topes (guardados en
-// privado/dhemaxTopes): 1 pedido por pistola cada 30 s y 20 por hora. Cada orden queda en privado/dhemaxOrdenes.
+// privado/dhemaxTopes): iniciar 1 por pistola cada 30 s y 20 por hora; detener (reenviable hasta que Dhemax confirme, 02-12)
+// 1 por pistola cada 10 s y 60 por hora, y si el vivo (< 90 s) ya no la ve cargando queda ok 'ya detenida'. Cada orden queda en
+// privado/dhemaxOrdenes (la confirmación por pistola también, aunque otro pedido pise el documento).
 // Pedidos de más de 2 min no se atienden. Iniciar exige `ppu` (patente) y `ppuFuente` ('sgdc' | 'semaforo'): sin patente
 // conocida no se inicia (rechazado: 'falta la patente'). Campos propios que agrega el robot del patio (marquesinas_sync):
 // `sgdc` (sincronización en Marquesinas) y `dobleCheck`; el robot Dhemax nunca los toca (solo update de sus campos).
@@ -32,6 +34,9 @@ export const PISTOLAS = [
 export const EDAD_MAXIMA_PEDIDO_MS = 2 * 60000; // un pedido más viejo no se manda (nadie lo está esperando)
 export const ENTRE_PEDIDOS_PISTOLA_MS = 30000; // máximo 1 pedido por pistola cada 30 s
 export const MAX_POR_HORA = 20;
+// Detener se puede reenviar hasta que Dhemax confirme que la carga terminó: tope propio y suave (anti-rebote).
+export const ENTRE_DETENER_PISTOLA_MS = 10000; // máximo 1 detener por pistola cada 10 s
+export const MAX_DETENER_POR_HORA = 60;
 export const FUENTES_PPU = ['sgdc', 'semaforo']; // de dónde salió la patente de un inicio (reserva SGDC o anotada en el semáforo)
 const PATENTE = /^[A-Z0-9]{5,7}$/;
 
@@ -178,15 +183,32 @@ export async function atenderPedido(bd, ref, datos, c) {
     if (accion === '?' || pistola === '?') return cerrar('rechazado', 'datos no válidos');
     if (accion === 'iniciar' && !patenteValida(d)) return cerrar('rechazado', 'falta la patente');
     if (cfg.data()?.activo !== true) return cerrar('rechazado', 'apagado');
-    const motivo = motivoSegunVivo(accion, c.vivoDe(pistola), ahora);
+    const vivo = c.vivoDe(pistola);
+    const motivo = motivoSegunVivo(accion, vivo, ahora);
+    // Detener con el vivo fresco y la pistola ya sin cargar: el cargador cumplió una orden anterior (no es un rechazo).
+    if (motivo === 'la pistola no está cargando' && accion === 'detener' && vivo?.leido != null) {
+      tx.update(ref, { estado: 'ok', respuesta: 'ya detenida (Dhemax no la ve cargando)', confirmado: true, en: c.marca() });
+      return { que: 'cerrado', estado: 'ok', respuesta: 'ya detenida', accion, pistola };
+    }
     if (motivo) return cerrar('rechazado', motivo);
     const topes = topesDoc.data() ?? {};
-    const recientes = (topes.recientes ?? []).filter((t) => ahora - t < 3600000);
-    const ultima = topes.porPistola?.[pistola];
-    if (recientes.length >= MAX_POR_HORA || (ultima != null && ahora - ultima < ENTRE_PEDIDOS_PISTOLA_MS)) {
-      return cerrar('rechazado', 'tope');
+    if (accion === 'detener') {
+      // Topes propios de detener (guardados aparte: no gastan los de iniciar).
+      const t = topes.detener ?? {};
+      const recientes = (t.recientes ?? []).filter((x) => ahora - x < 3600000);
+      const ultima = t.porPistola?.[pistola];
+      if (recientes.length >= MAX_DETENER_POR_HORA || (ultima != null && ahora - ultima < ENTRE_DETENER_PISTOLA_MS)) {
+        return cerrar('rechazado', 'tope');
+      }
+      tx.set(refTopes, { ...topes, detener: { porPistola: { ...(t.porPistola ?? {}), [pistola]: ahora }, recientes: [...recientes, ahora] } });
+    } else {
+      const recientes = (topes.recientes ?? []).filter((t) => ahora - t < 3600000);
+      const ultima = topes.porPistola?.[pistola];
+      if (recientes.length >= MAX_POR_HORA || (ultima != null && ahora - ultima < ENTRE_PEDIDOS_PISTOLA_MS)) {
+        return cerrar('rechazado', 'tope');
+      }
+      tx.set(refTopes, { ...topes, porPistola: { ...(topes.porPistola ?? {}), [pistola]: ahora }, recientes: [...recientes, ahora] });
     }
-    tx.set(refTopes, { porPistola: { ...(topes.porPistola ?? {}), [pistola]: ahora }, recientes: [...recientes, ahora] });
     tx.update(ref, { estado: 'enviando' });
     return { que: 'enviar', accion, pistola, por: typeof d.por === 'string' ? d.por.slice(0, 40) : null };
   });
@@ -208,35 +230,46 @@ export async function atenderPedido(bd, ref, datos, c) {
   c.log(`Dhemax orden: ${decision.accion} ${decision.pistola} → ${estado === 'ok' ? respuesta : `error (${respuesta})`}`);
   // Solo se anota si el documento sigue siendo este mismo pedido (la app pudo mandar otro mientras tanto).
   const refRegistro = bd.doc('privado/dhemaxOrdenes');
+  const enRegistro = c.ahora();
   await bd.runTransaction(async (tx) => {
     const [pedido, reg] = await Promise.all([tx.get(ref), tx.get(refRegistro)]);
     const d = pedido.data();
     if (d && d.estado === 'enviando' && ms(d.fecha) === fecha) tx.update(ref, { estado, respuesta, en: c.marca() });
     const ordenes = [...(reg.data()?.ordenes ?? []), {
-      accion: decision.accion, pistola: decision.pistola, estado, respuesta, por: decision.por, en: c.ahora(),
+      accion: decision.accion, pistola: decision.pistola, estado, respuesta, por: decision.por, en: enRegistro,
     }].slice(-MAX_REGISTRO);
     tx.set(refRegistro, { ordenes });
   });
   if (estado !== 'ok') return undefined;
   return {
-    confirmacion: confirmarOrden(bd, ref, fecha, decision.accion, decision.pistola, c)
+    confirmacion: confirmarOrden(bd, ref, fecha, decision.accion, decision.pistola, c, enRegistro)
       .catch((e) => c.log(`Dhemax orden: no pude confirmar (${recorteSeguro(e?.message, 80)})`)),
   };
 }
 
 /// Mira el estado en vivo de la pistola en las 1–2 pasadas siguientes: ¿el cargador cumplió la orden?
 /// Deja `confirmado: true|false` en el pedido (si sigue siendo el mismo).
-export async function confirmarOrden(bd, ref, fecha, accion, pistola, c) {
+/// La confirmación es por pistola: aunque llegue otro pedido (otra pistola) y pise el documento, el resultado queda en la
+/// entrada de la orden en privado/dhemaxOrdenes ([enRegistro] = su hora) y en el pedido solo si sigue siendo el mismo.
+export async function confirmarOrden(bd, ref, fecha, accion, pistola, c, enRegistro = null) {
   let confirmado = false;
   for (let i = 0; i < 2 && !confirmado; i++) {
     await c.esperar(PASO_CONFIRMAR_MS);
     const v = c.vivoDe(pistola);
     if (v && v.leido != null && c.ahora() - v.leido <= VIVO_MAX_MS) confirmado = accion === 'detener' ? !cargando(v.estado) : cargando(v.estado);
   }
+  const refRegistro = bd.doc('privado/dhemaxOrdenes');
   await bd.runTransaction(async (tx) => {
-    const d = (await tx.get(ref)).data();
+    // Firestore: primero todas las lecturas, después las escrituras.
+    const [pedido, reg] = await Promise.all([tx.get(ref), enRegistro == null ? null : tx.get(refRegistro)]);
+    const d = pedido.data();
     if (d && d.estado === 'ok' && ms(d.fecha) === fecha) tx.update(ref, { confirmado });
+    const ordenes = reg?.data()?.ordenes;
+    if (!Array.isArray(ordenes)) return;
+    const i = ordenes.findIndex((o) => o.en === enRegistro && o.pistola === pistola && o.accion === accion);
+    if (i >= 0) tx.set(refRegistro, { ordenes: ordenes.map((o, j) => (j === i ? { ...o, confirmado } : o)) });
   });
+
 }
 
 /// Escucha robot/pedidoDhemax (1 lectura + 1 por cambio) y atiende los pendientes de a uno.
