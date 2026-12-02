@@ -4,14 +4,16 @@
 // lectura) y solo puede llamar las 2 rutas de la lista RUTAS, para pistolas del catálogo (las 26 del terminal).
 // Las rutas y cuerpos son los que manda la página oficial (pge.dhemax.cl, HAR del 01-12).
 //
-// Flujo: la app (solo admin) deja `robot/pedidoDhemax` = { accion, pistola, ppu?, fecha, por, porNombre,
+// Flujo: la app (solo admin) deja `robot/pedidoDhemax` = { accion, pistola, ppu?, ppuFuente?, fecha, por, porNombre,
 // estado: 'pendiente' }. El robot Dhemax (dhemax_sync.mjs, onSnapshot de ese único documento) lo toma con una
 // transacción (pendiente → enviando), manda la orden y deja { estado: 'ok' | 'error' | 'rechazado' | 'vencido',
 // respuesta, en }. Interruptor: config/dhemaxComandos.activo (false o sin documento = todo rechazado).
 // Antes de mandar mira el estado en vivo de la pistola (detener exige cargando; iniciar exige que no cargue y que
 // haya un bus enchufado) y después confirma con las 1–2 pasadas siguientes (`confirmado`). Topes (guardados en
 // privado/dhemaxTopes): 1 pedido por pistola cada 30 s y 20 por hora. Cada orden queda en privado/dhemaxOrdenes.
-// Pedidos de más de 2 min no se atienden.
+// Pedidos de más de 2 min no se atienden. Iniciar exige `ppu` (patente) y `ppuFuente` ('sgdc' | 'semaforo'): sin patente
+// conocida no se inicia (rechazado: 'falta la patente'). Campos propios que agrega el robot del patio (marquesinas_sync):
+// `sgdc` (sincronización en Marquesinas) y `dobleCheck`; el robot Dhemax nunca los toca (solo update de sus campos).
 // El log de GitHub Actions es público: solo acción + pistola + resultado (nunca nombres, PPU, token ni respuesta).
 
 import { BASE, ErrorDhemax, esErrorDeRed } from './dhemax_api.mjs';
@@ -30,6 +32,11 @@ export const PISTOLAS = [
 export const EDAD_MAXIMA_PEDIDO_MS = 2 * 60000; // un pedido más viejo no se manda (nadie lo está esperando)
 export const ENTRE_PEDIDOS_PISTOLA_MS = 30000; // máximo 1 pedido por pistola cada 30 s
 export const MAX_POR_HORA = 20;
+export const FUENTES_PPU = ['sgdc', 'semaforo']; // de dónde salió la patente de un inicio (reserva SGDC o anotada en el semáforo)
+const PATENTE = /^[A-Z0-9]{5,7}$/;
+
+/// ¿El pedido de iniciar trae patente válida y su fuente? (Sin patente no se inicia: decisión del usuario, 02-12.)
+export const patenteValida = (d) => typeof d?.ppu === 'string' && PATENTE.test(d.ppu) && FUENTES_PPU.includes(d.ppuFuente);
 
 // Constantes del inicio: IGUAL QUE LA PÁGINA DE DHEMAX (HAR 01-12). La web manda siempre estos mismos valores
 // (el perfil de carga no es OCPP válido: "Negative", "DDD"); no se inventa ninguno.
@@ -169,6 +176,7 @@ export async function atenderPedido(bd, ref, datos, c) {
     };
     if (ahora - fecha > EDAD_MAXIMA_PEDIDO_MS) return cerrar('vencido', 'pedido vencido');
     if (accion === '?' || pistola === '?') return cerrar('rechazado', 'datos no válidos');
+    if (accion === 'iniciar' && !patenteValida(d)) return cerrar('rechazado', 'falta la patente');
     if (cfg.data()?.activo !== true) return cerrar('rechazado', 'apagado');
     const motivo = motivoSegunVivo(accion, c.vivoDe(pistola), ahora);
     if (motivo) return cerrar('rechazado', motivo);

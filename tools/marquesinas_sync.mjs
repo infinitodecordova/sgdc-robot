@@ -31,6 +31,7 @@ import { Bitacora } from './bitacora.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
 import { Liberador } from './marquesinas_liberar.mjs';
 import { Marcador, ajustesDePistola } from './marquesinas_marcar.mjs';
+import { Sincronizador } from './marquesinas_sincronizar.mjs';
 
 const BASE = 'http://186.67.130.114:8091/api/v2';
 const TERMINAL = 6; // Camilo Henríquez
@@ -146,6 +147,7 @@ async function leerPistolas(token, crudo = []) {
   const buses = {};
   const ids = {}; // id de cada pistola en la página (lo pide la liberación); no se guarda en Firestore
   const ajustes = {}; // tiempo/especial/enInspeccion de cada pistola (los pide marcar en revisión); no se guarda en Firestore
+  const refs = {}; // { marquesinaId, cargadorId, pistolaId } de cada pistola (los pide sincronizar tras iniciar); no se guarda
   for (const m of j.marquesinas ?? []) {
     for (const c of m.cargadores ?? []) {
       for (const p of c.pistolas ?? []) {
@@ -170,11 +172,14 @@ async function leerPistolas(token, crudo = []) {
         pistolas[p.nombre] = dato;
         if (Number.isInteger(p.id)) ids[p.nombre] = p.id;
         ajustes[p.nombre] = ajustesDePistola(p);
+        if ([m.id, c.id, p.id].every((x) => Number.isInteger(x) && x > 0)) {
+          refs[p.nombre] = { marquesinaId: m.id, cargadorId: c.id, pistolaId: p.id };
+        }
         if (ppu) buses[ppu] = { pistola: p.nombre, ...dato };
       }
     }
   }
-  return { pistolas, buses, ids, ajustes };
+  return { pistolas, buses, ids, ajustes, refs };
 }
 
 // ------------------------------------------------------------------ desde / ritmo / curva
@@ -419,6 +424,10 @@ export async function correrMarquesinas({
   const marcador = escribe
     ? new Marcador({ db, usuario: process.env.MARQ_ROBOT_USUARIO ?? '', clave: process.env.MARQ_ROBOT_CLAVE ?? '' })
     : null;
+  // Sincronizar en SGDC lo que el admin inició desde la app + doble check (escucha robot/pedidoDhemax); mismo usuario del robot.
+  const sincronizador = escribe
+    ? new Sincronizador({ db, usuario: process.env.MARQ_ROBOT_USUARIO ?? '', clave: process.env.MARQ_ROBOT_CLAVE ?? '' })
+    : null;
   // Lectura fresca para el marcador (usa el token vigente; sin sesión falla y el pedido queda en error).
   const leerFresco = async () => {
     if (!token) throw new Error('sin sesión de lectura');
@@ -542,6 +551,8 @@ export async function correrMarquesinas({
         await marcador.escuchar(leerFresco);
         await marcador.paso({ ajustes: lectura.ajustes, releer: leerFresco });
       }
+      // Órdenes de iniciar ya enviadas a Dhemax: sincroniza en SGDC a los 15 s y revisa los dos lados (nunca lanza).
+      if (sincronizador) await sincronizador.escuchar(leerFresco);
     } catch (e) {
       let fatal;
       if (e.login) {
@@ -574,6 +585,7 @@ export async function correrMarquesinas({
   }
 
   marcador?.detener();
+  sincronizador?.detener();
   await guardarCurva('al terminar');
   await bitacora.flush(Date.now(), true);
   const dur = Math.round((Date.now() - inicio) / T.min);

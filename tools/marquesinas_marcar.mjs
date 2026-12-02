@@ -1,7 +1,8 @@
 // Marcar / desmarcar una pistola "en revisión" (el "!" de Marquesinas, campo enInspeccion), pedido desde la app.
 //
 // ⚠️ Usa la misma cuenta aparte del robot que la liberación (MARQ_ROBOT_USUARIO / MARQ_ROBOT_CLAVE). El cliente
-// ClienteMarcar solo puede llamar UNA ruta (PUT marquesinas/pistola/ajustes/actualiza/<id entero>, HAR 02-12);
+// ClienteMarcar solo puede llamar 3 rutas (PUT marquesinas/pistola/ajustes/actualiza/<id entero>; y, para sincronizar tras
+// iniciar una carga, POST pistola/cambio/estado con estadoId 2 y POST carga/sincroniza: marquesinas_sincronizar.mjs; HAR 02-12);
 // marquesinas_sync.mjs sigue siendo de solo lectura. Misma idea que dhemax_comandos.mjs: interruptor, topes
 // persistidos, registro, confirmación y log corto (el log de GitHub Actions es público: solo acción + pistola +
 // resultado, nunca usuario, token, userId ni el nombre de quien lo pidió).
@@ -49,15 +50,28 @@ export const CONFIRMAR_MS = 2 * 60000; // si en este tiempo la lectura no muestr
 export const LEER_CONFIG_MS = 5 * 60000; // el interruptor, para la limpieza
 export const LEER_CIERRE_MS = 3 * 60000; // cada cuánto se mira si cerró el turno de una marca
 export const MAX_INTENTOS_LIMPIEZA = 3; // errores seguidos antes de dejar la pistola para la próxima corrida
+export const RUTA_RESERVAR = 'marquesinas/pistola/cambio/estado';
+export const RUTA_SINCRONIZAR = 'marquesinas/carga/sincroniza';
+const PPU_VALIDA = /^[A-Z0-9]{5,7}$/;
 const ROBOT_PAUSA = 'marqMarcar'; // pausa de login persistente (privado/pausa_marqMarcar)
 const TEXTO_RED = 'Puede haberse enviado: revisa el patio antes de repetir';
 
 const ms = (v) => (v?.toMillis ? v.toMillis() : v instanceof Date ? v.getTime() : typeof v === 'number' ? v : null);
 const textoError = (e) => (esErrorDeRed(e) || e?.name === 'TimeoutError' ? TEXTO_RED : recorteSeguro(e?.message ?? 'error', 80));
 
-/// Lista cerrada de rutas de escritura (método + ruta): solo el PUT de ajustes de UNA pistola (id entero positivo).
-export function rutaPermitida(metodo, ruta) {
-  return metodo === 'PUT' && /^marquesinas\/pistola\/ajustes\/actualiza\/[1-9]\d{0,8}$/.test(String(ruta));
+/// Ruta (sin cuerpo) que el cliente conoce: el PUT de ajustes de UNA pistola (id entero positivo) y, desde el 02-12, las 2
+/// del inicio sincronizado en SGDC (POST cambio/estado y POST carga/sincroniza).
+function rutaConocida(metodo, ruta) {
+  const r = String(ruta);
+  return (metodo === 'PUT' && /^marquesinas\/pistola\/ajustes\/actualiza\/[1-9]\d{0,8}$/.test(r))
+    || (metodo === 'POST' && (r === RUTA_RESERVAR || r === RUTA_SINCRONIZAR));
+}
+
+/// Lista cerrada de rutas de escritura (método + ruta [+ cuerpo]): el PUT de ajustes; POST carga/sincroniza; y POST
+/// cambio/estado solo con `estadoId: 2` (reservar: nunca liberar ni otro estado), por eso esa ruta exige el cuerpo.
+export function rutaPermitida(metodo, ruta, cuerpo = undefined) {
+  if (!rutaConocida(metodo, ruta)) return false;
+  return String(ruta) === RUTA_RESERVAR ? cuerpo?.estadoId === 2 : true;
 }
 
 /// Ajustes de una pistola tal como los entrega estacion/6 ({ tiempo, especial, enInspeccion: 0|1 }). Si `tiempo` o
@@ -146,9 +160,9 @@ export class ClienteMarcar {
     if (!this.#token || this.#exp - this.ahora() < 5 * 60000) await this.#entrar();
   }
 
-  async #put(ruta, cuerpo) {
+  async #pedir(metodo, ruta, cuerpo) {
     return this.fetchFn(`${BASE}/${ruta}`, {
-      method: 'PUT',
+      method: metodo,
       headers: { 'Content-Type': 'application/json;charset=utf-8', Accept: 'application/json', authorization: `Bearer ${this.#token}` },
       body: JSON.stringify(cuerpo),
       signal: AbortSignal.timeout(this.espera),
@@ -158,12 +172,16 @@ export class ClienteMarcar {
   /// Único camino a la página: método + ruta tienen que pasar [rutaPermitida]. Devuelve el JSON de la respuesta.
   /// [cuerpo] es una función (usuarioId) → cuerpo, porque el id del usuario sale del token.
   async enviar(metodo, ruta, cuerpo) {
-    if (!rutaPermitida(metodo, ruta)) throw new Error('Ruta no permitida en el cliente de marcas');
+    if (!rutaConocida(metodo, ruta)) throw new Error('Ruta no permitida en el cliente de marcas');
     await this.#sesion();
-    let r = await this.#put(ruta, cuerpo(this.#userId));
+    let c = cuerpo(this.#userId);
+    if (!rutaPermitida(metodo, ruta, c)) throw new Error('Ruta no permitida en el cliente de marcas');
+    let r = await this.#pedir(metodo, ruta, c);
     if (r.status === 401 || r.status === 403) {
       await this.#entrar();
-      r = await this.#put(ruta, cuerpo(this.#userId));
+      c = cuerpo(this.#userId);
+      if (!rutaPermitida(metodo, ruta, c)) throw new Error('Ruta no permitida en el cliente de marcas'); // el reintento también se valida
+      r = await this.#pedir(metodo, ruta, c);
     }
     if (!r.ok) throw new Error(`Marquesinas respondió ${r.status}`);
     try {
@@ -182,6 +200,29 @@ export class ClienteMarcar {
       tiempo: ajustes.tiempo, especial: ajustes.especial, enInspeccion, usuarioId,
     }));
     if (typeof j?.msg !== 'string' || !/actualizado los ajustes/i.test(j.msg)) {
+      throw Object.assign(new Error('respuesta inesperada (HTTP 200)'), { detalle: recorteSeguro(j?.msg ?? '', 60) });
+    }
+    return 'correcto';
+  }
+
+  /// Reserva la pistola para [ppu] (estadoId 2). [ids] = { marquesinaId, cargadorId, pistolaId } de estacion/6.
+  async reservar(ids, ppu) {
+    const { marquesinaId, cargadorId, pistolaId } = ids ?? {};
+    if (![marquesinaId, cargadorId, pistolaId].every((x) => Number.isInteger(x) && x > 0)) throw new Error('ids no válidos');
+    if (typeof ppu !== 'string' || !PPU_VALIDA.test(ppu)) throw new Error('patente no válida');
+    const j = await this.enviar('POST', RUTA_RESERVAR, (usuarioId) => ({ marquesinaId, cargadorId, pistolaId, estadoId: 2, ppu, usuarioId }));
+    if (typeof j?.msg !== 'string' || !/ha reservado la pistola/i.test(j.msg)) {
+      throw Object.assign(new Error('respuesta inesperada (HTTP 200)'), { detalle: recorteSeguro(j?.msg ?? '', 60) });
+    }
+    return 'correcto';
+  }
+
+  /// Pide sincronizar la pistola (lo que hace el botón de la página: amperes y terminalId fijos, como ella).
+  async sincronizar(ids) {
+    const { cargadorId, pistolaId } = ids ?? {};
+    if (![cargadorId, pistolaId].every((x) => Number.isInteger(x) && x > 0)) throw new Error('ids no válidos');
+    const j = await this.enviar('POST', RUTA_SINCRONIZAR, (usuarioId) => ({ cargadorId, pistolaId, usuarioId, amperes: 200, terminalId: '6' }));
+    if (typeof j?.msg !== 'string' || !/sincronizaci[oó]n .* en curso/i.test(j.msg)) {
       throw Object.assign(new Error('respuesta inesperada (HTTP 200)'), { detalle: recorteSeguro(j?.msg ?? '', 60) });
     }
     return 'correcto';
