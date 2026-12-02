@@ -30,6 +30,7 @@ import { recorteSeguro } from './log_seguro.mjs';
 import { Bitacora } from './bitacora.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
 import { Liberador } from './marquesinas_liberar.mjs';
+import { Marcador, ajustesDePistola } from './marquesinas_marcar.mjs';
 
 const BASE = 'http://186.67.130.114:8091/api/v2';
 const TERMINAL = 6; // Camilo Henríquez
@@ -115,7 +116,7 @@ class ErrorHttp extends Error {
   }
 }
 
-/// Una lectura de la página: { pistolas, buses, ids } (sin desde/ritmo todavía).
+/// Una lectura de la página: { pistolas, buses, ids, ajustes } (sin desde/ritmo todavía).
 async function leerPistolas(token, crudo = []) {
   const r = await pedir(`${BASE}/marquesinas/estacion/${TERMINAL}`, {
     headers: { Accept: 'application/json', authorization: `Bearer ${token}` },
@@ -144,6 +145,7 @@ async function leerPistolas(token, crudo = []) {
   const pistolas = {};
   const buses = {};
   const ids = {}; // id de cada pistola en la página (lo pide la liberación); no se guarda en Firestore
+  const ajustes = {}; // tiempo/especial/enInspeccion de cada pistola (los pide marcar en revisión); no se guarda en Firestore
   for (const m of j.marquesinas ?? []) {
     for (const c of m.cargadores ?? []) {
       for (const p of c.pistolas ?? []) {
@@ -167,11 +169,12 @@ async function leerPistolas(token, crudo = []) {
         };
         pistolas[p.nombre] = dato;
         if (Number.isInteger(p.id)) ids[p.nombre] = p.id;
+        ajustes[p.nombre] = ajustesDePistola(p);
         if (ppu) buses[ppu] = { pistola: p.nombre, ...dato };
       }
     }
   }
-  return { pistolas, buses, ids };
+  return { pistolas, buses, ids, ajustes };
 }
 
 // ------------------------------------------------------------------ desde / ritmo / curva
@@ -412,6 +415,15 @@ export async function correrMarquesinas({
   const liberador = escribe
     ? new Liberador({ db, usuario: process.env.MARQ_ROBOT_USUARIO ?? '', clave: process.env.MARQ_ROBOT_CLAVE ?? '' })
     : null;
+  // Marcar/desmarcar pistolas "en revisión" pedido desde la app (robot/pedidoMarcar); mismo usuario del robot.
+  const marcador = escribe
+    ? new Marcador({ db, usuario: process.env.MARQ_ROBOT_USUARIO ?? '', clave: process.env.MARQ_ROBOT_CLAVE ?? '' })
+    : null;
+  // Lectura fresca para el marcador (usa el token vigente; sin sesión falla y el pedido queda en error).
+  const leerFresco = async () => {
+    if (!token) throw new Error('sin sesión de lectura');
+    return leerPistolas(token);
+  };
   // Bitácora del turno (privado/bitacora_*_patio): cuenta aparte del tope de escrituras del estado en vivo.
   const bitacora = new Bitacora({ db: escribe ? db : null, tipo: 'patio', anotarError: (e) => anotarError(db, e), escala });
   await bitacora.iniciar();
@@ -525,6 +537,11 @@ export async function correrMarquesinas({
       if (Date.now() - ultimaCurva >= T.curva) await guardarCurva('cada 10 min');
       // Liberación (cuenta aparte de las escrituras de arriba; nunca lanza).
       if (liberador) await liberador.paso({ pistolas, buses, ids: lectura.ids, releer: () => leerPistolas(token) });
+      // Marcas pedidas desde la app: escucha el pedido (desde la primera lectura buena), confirma y limpia (nunca lanza).
+      if (marcador) {
+        await marcador.escuchar(leerFresco);
+        await marcador.paso({ ajustes: lectura.ajustes, releer: leerFresco });
+      }
     } catch (e) {
       let fatal;
       if (e.login) {
@@ -556,6 +573,7 @@ export async function correrMarquesinas({
     await new Promise((r) => setTimeout(r, Math.max(0, T.cada - (Date.now() - t0))));
   }
 
+  marcador?.detener();
   await guardarCurva('al terminar');
   await bitacora.flush(Date.now(), true);
   const dur = Math.round((Date.now() - inicio) / T.min);
