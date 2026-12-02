@@ -61,7 +61,14 @@ export const LEER_DATOS_CON_BUS_MS = 60000; // mientras haya una candidata con b
 export const LEER_CONFIG_MS = 5 * 60000;
 export const MAX_REGISTRO = 200;
 export const MAX_ULTIMAS = 20;
-export const CONFIRMAR_MS = 3 * 60000; // si en este tiempo no quedó disponible, confirmado = false
+export const CONFIRMAR_MS = 3 * 60000; // si en este tiempo sigue operativa con la misma ppu, confirmado = false
+
+/// true si la pistola ya no está en operativo (código 6) con la misma ppu (se fue o la tomó otro bus);
+/// false si a los CONFIRMAR_MS sigue igual; null = todavía no se sabe.
+export function estadoConfirmacion(p, x, ahora) {
+  if (x && !(x.codigo === 6 && (x.ppu ?? null) === (p.ppu ?? null))) return true;
+  return ahora - p.en > CONFIRMAR_MS ? false : null;
+}
 export const PAUSA_LOGIN_MS = 60 * 60000;
 export const ODO_MIN_KM = 0.3; // GPS inútil: el odómetro debe avanzar al menos esto desde que se anotó la partida
 export const ODO_MAX_MS = 10 * 60000; // el odómetro debe ser de hace menos de esto
@@ -507,14 +514,13 @@ export class Liberador {
     return this.#guardar((l) => [...l, entrada]);
   }
 
-  /// En las lecturas siguientes la pistola debe quedar disponible (estado 1) → confirmado.
+  /// En las lecturas siguientes la pistola ya no debe estar en operativo con la misma ppu → confirmado.
   async #confirmar(pistolas, ahora) {
     if (!this.pendientes.length) return;
     const resueltas = [];
     for (const p of this.pendientes) {
-      const x = pistolas[p.nombre];
-      if (x && x.codigo === 1) resueltas.push({ ...p, confirmado: true });
-      else if (ahora - p.en > CONFIRMAR_MS) resueltas.push({ ...p, confirmado: false });
+      const c = estadoConfirmacion(p, pistolas[p.nombre], ahora);
+      if (c !== null) resueltas.push({ ...p, confirmado: c });
     }
     if (!resueltas.length) return;
     this.pendientes = this.pendientes.filter((p) => !resueltas.some((r) => r.nombre === p.nombre && r.en === p.en));
@@ -523,7 +529,7 @@ export class Liberador {
         const r = resueltas.find((y) => y.nombre === e.pistola && y.en === e.en);
         return r ? { ...e, confirmado: r.confirmado } : e;
       }));
-      for (const r of resueltas) this.log(`Marquesinas liberar: ${r.nombre}${r.ppu ? ` ${r.ppu}` : ''} → ${r.confirmado ? 'confirmada (quedó disponible)' : 'no se confirmó'}`);
+      for (const r of resueltas) this.log(`Marquesinas liberar: ${r.nombre}${r.ppu ? ` ${r.ppu}` : ''} → ${r.confirmado ? 'confirmada (ya no está operativa con ese bus)' : 'no se confirmó'}`);
     } catch (e) {
       this.log(`Marquesinas liberar: no pude anotar la confirmación (${recorteSeguro(e?.message, 80)})`);
     }
