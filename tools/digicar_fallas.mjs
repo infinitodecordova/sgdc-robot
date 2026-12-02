@@ -83,12 +83,22 @@ export function fallasActuales({ flota, filas, buses = {}, taller = new Set(), e
   return r;
 }
 
+/// Deja una sola entrada por ppu+tipo+desde (la de `hasta` mayor), en el orden de la última de cada una.
+function compactarHistorial(historial) {
+  const mejor = new Map();
+  for (const h of historial) {
+    const k = `${h.ppu}|${h.tipo}|${h.desde}`;
+    if (!mejor.has(k) || h.hasta >= mejor.get(k).hasta) mejor.set(k, h);
+  }
+  return historial.filter((h) => mejor.get(`${h.ppu}|${h.tipo}|${h.desde}`) === h);
+}
+
 /// Pone al día el registro con las fallas de ahora. Devuelve { registro, cambio }: `cambio` solo si cambió el conjunto
 /// de abiertas (alta, baja, tipo o taller) o el historial; `ultimaVez` se actualiza en memoria sin contar como cambio.
 export function actualizarRegistro(registro, actuales, ahoraMs) {
   const abiertas = {};
-  let historial = [...(registro.historial ?? [])];
-  let cambio = false;
+  let historial = compactarHistorial(registro.historial ?? []);
+  let cambio = historial.length !== (registro.historial ?? []).length;
   for (const [ppu, a] of Object.entries(registro.abiertas ?? {})) {
     const hoy = actuales.get(ppu);
     if (hoy && hoy.tipo === a.tipo) {
@@ -101,6 +111,8 @@ export function actualizarRegistro(registro, actuales, ahoraMs) {
   }
   for (const [ppu, hoy] of actuales) {
     if (abiertas[ppu]) continue;
+    // Misma falla que sigue (se cerró y reabrió con el mismo desde): no cuenta como cerrada.
+    historial = historial.filter((h) => !(h.ppu === ppu && h.tipo === hoy.tipo && h.desde === hoy.desde));
     abiertas[ppu] = { tipo: hoy.tipo, desde: hoy.desde, ultimaVez: ahoraMs, enTaller: hoy.enTaller };
     cambio = true;
   }
