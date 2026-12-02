@@ -53,6 +53,9 @@ export const MAX_REGISTRO = 200;
 export const MAX_ULTIMAS = 20;
 export const CONFIRMAR_MS = 3 * 60000; // si en este tiempo no quedó disponible, confirmado = false
 export const PAUSA_LOGIN_MS = 60 * 60000;
+export const ODO_MIN_KM = 0.3; // GPS inútil: el odómetro debe avanzar al menos esto desde que se anotó la partida
+export const ODO_MAX_MS = 10 * 60000; // el odómetro debe ser de hace menos de esto
+export const ODO_GUARDAR_MS = 12 * 3600000; // las partidas guardadas se borran pasadas 12 h
 const TEXTO_RED = 'puede haberse enviado: revisa el patio';
 const FALLAS_GPS = new Set(['GPS_PEGADO', 'SIN_DATOS', 'SIN_GPS']);
 
@@ -60,12 +63,36 @@ const ms = (v) => (v?.toMillis ? v.toMillis() : v instanceof Date ? v.getTime() 
 const hora = (t) => new Date(t).toLocaleTimeString('es-CL', { timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit', hour12: false });
 const no = (motivo) => ({ liberar: false, motivo });
 
-/// Decisión pura. Siempre devuelve { liberar, motivo } con un motivo legible.
+const kmTexto = (km) => km.toFixed(1).replace('.', ',');
+
+/// ¿El GPS del bus no sirve para saber si salió? (pegado, falla, posición no válida o sin posición/vieja)
+export function gpsInutil(b, fallasBus, ahora) {
+  const tipo = fallasBus?.tipo;
+  return !!b && (b.gpsPegado || tipo === 'GPS_PEGADO' || (tipo && FALLAS_GPS.has(tipo)) || b.posInvalida
+    || b.lat == null || b.lng == null || b.posFecha == null || ahora - b.posFecha > POS_MAX_MS);
+}
+
+/// Odómetro de digiCAR confiable: lectura de ≤ 10 min y no pegado (misma idea que digicar_sync: ODOMETRO_PEGADO).
+export const odoFresco = (b, ahora) => b?.odometro != null && b.odoFecha != null && ahora - b.odoFecha <= ODO_MAX_MS && b.odoPegado !== true;
+
+/// ¿La salida del planillón ("HH:MM", sin fecha) ocurrió después de [desde]? Cae entre desde y ahora.
+function salioDespues(real, desde, ahora) {
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(real ?? ''));
+  const h = /^(\d{2}):(\d{2})/.exec(hora(desde));
+  if (!m || !h) return false;
+  const dif = ((+m[1] * 60 + +m[2]) - (+h[1] * 60 + +h[2]) + 1440) % 1440;
+  return dif <= (ahora - desde) / 60000 + 1;
+}
+
+/// Decisión pura. Siempre devuelve { liberar, motivo } con un motivo legible (y `anotarOdo: true` si hay que
+/// anotar el odómetro de partida).
 ///  pistola: { nombre, estado ('operativo'), codigo (6), ppu | null, desde (ms) }
 ///  dhemaxVivo: { estado, conectado, error, vivoEn (ms), ok, pausaHasta (ms) | null, robotEn (ms de config/dhemax) } | null
-///  digicarBus: { lat, lng, posFecha (ms), gpsPegado, posInvalida, salidaFecha (ms) | null, flotaActualizado (ms) } | null
+///  digicarBus: { lat, lng, posFecha (ms), gpsPegado, posInvalida, salidaFecha (ms) | null, flotaActualizado (ms),
+///                odometro (km), odoFecha (ms), odoPegado } | null
 ///  fallasBus: { tipo } | null (digicar/fallas.abiertas[ppu]) · planillonBus: { servicio, real, salio? } | null
-export function decidirLiberacion({ pistola, dhemaxVivo = null, digicarBus = null, fallasBus = null, planillonBus = null, ahora }) {
+///  odoPartida: km del odómetro anotado al ver la candidata (solo si el GPS no sirve) | null
+export function decidirLiberacion({ pistola, dhemaxVivo = null, digicarBus = null, fallasBus = null, planillonBus = null, odoPartida = null, ahora }) {
   if (pistola?.estado !== 'operativo' || pistola?.codigo !== 6) return no('no está en operativo');
   const enOperativo = ahora - (pistola.desde ?? ahora);
   if (enOperativo < MIN_OPERATIVO_MIN * 60000) return no(`lleva menos de ${MIN_OPERATIVO_MIN} min en operativo`);
@@ -89,21 +116,27 @@ export function decidirLiberacion({ pistola, dhemaxVivo = null, digicarBus = nul
   // 4. Con bus: tiene que estar fuera de la marquesina, con GPS confiable.
   const b = digicarBus;
   if (!b) return no('sin dato de digiCAR del bus');
-  const tipo = fallasBus?.tipo;
-  if (b.gpsPegado || tipo === 'GPS_PEGADO') return no('GPS pegado');
-  if (tipo && FALLAS_GPS.has(tipo)) return no(`falla de digiCAR: ${tipo}`);
-  if (b.posInvalida) return no('posición no válida');
-  if (b.lat == null || b.lng == null || b.posFecha == null) return no('sin posición del bus');
+
+  // GPS que no sirve: el odómetro es la prueba de movimiento (avanzó ≥ ODO_MIN_KM desde la partida).
+  if (gpsInutil(b, fallasBus, ahora)) {
+    if (!odoFresco(b, ahora)) return no('GPS pegado y sin odómetro confiable');
+    if (odoPartida == null) return { liberar: false, motivo: 'GPS pegado: anotando odómetro de partida', anotarOdo: true };
+    const km = b.odometro - odoPartida;
+    if (km < ODO_MIN_KM) return no('GPS pegado y el odómetro no avanza');
+    if (b.odoFecha <= pistola.desde) return no('GPS pegado: el odómetro es anterior al fin de la carga');
+    return { liberar: true, motivo: `ok: odómetro avanzó ${kmTexto(km)} km (GPS pegado)` };
+  }
+
   if (b.flotaActualizado == null || ahora - b.flotaActualizado > POS_MAX_MS) return no('digiCAR atrasado');
-  if (ahora - b.posFecha > POS_MAX_MS) return no('posición del bus vieja (más de 10 min)');
   if (b.posFecha <= pistola.desde) return no('la posición del bus es anterior al fin de la carga');
   const u = ubicarGps(b.lat, b.lng, Infinity);
   const dist = u ? Math.round(u.distM) : null;
   if (dist == null) return no('no se pudo medir la distancia a la marquesina');
   if (dist < FUERA_MARQUESINA_M) return no('sigue en la marquesina o pegado a ella');
 
-  // Evidencia extra (solo informa): salida a servicio o FTS.
-  const sal = planillonBus?.real ? planillonBus : planillonBus?.salio?.real ? planillonBus.salio : null;
+  // Evidencia extra (solo informa): salida a servicio o FTS, solo si es posterior al fin de la carga (si no, es otra vuelta).
+  const sal = [planillonBus?.real ? planillonBus : null, planillonBus?.salio?.real ? planillonBus.salio : null]
+    .find((x) => x && salioDespues(x.real, pistola.desde, ahora)) ?? null;
   const servicio = sal ? ` · salió ${String(sal.real).slice(0, 5)} ${String(sal.servicio ?? '').slice(0, 14)}` : b.salidaFecha != null && b.salidaFecha > pistola.desde
     ? ` · salió del terminal ${hora(b.salidaFecha)}` : '';
   return { liberar: true, motivo: `ok: fuera de la marquesina (${dist} m)${servicio}` };
@@ -218,6 +251,7 @@ export class Liberador {
     this.ultimoMotivo = new Map();
     this.simuladas = new Set();
     this.pendientes = []; // liberaciones por confirmar
+    this.odoPartidas = null; // Map clave → { km, en }: odómetro de partida (se carga 1 vez de privado/marqLiberarOdo)
     this.pausadoHasta = 0;
     this.pausaLeida = 0; // cuándo se leyó la pausa persistente
     if (!this.activo) log('Marquesinas liberar: sin usuario del robot: liberación apagada.');
@@ -298,6 +332,7 @@ export class Liberador {
       digicarBus: f ? {
         lat: f.lat ?? null, lng: f.lng ?? null, posFecha: ms(f.posFecha), gpsPegado: f.gpsPegado === true,
         posInvalida: f.posInvalida === true, salidaFecha: ms(f.salida?.fecha), flotaActualizado: ms(datos.flota.actualizado),
+        odometro: typeof f.odometro === 'number' ? f.odometro : null, odoFecha: ms(f.odoFecha), odoPegado: f.odoPegado === true,
       } : null,
       fallasBus: c.ppu ? datos.fallas.abiertas?.[c.ppu] ?? null : null,
       planillonBus: c.ppu ? datos.planillon.buses?.[c.ppu] ?? null : null,
@@ -311,14 +346,48 @@ export class Liberador {
     this.log(`Marquesinas liberar: ${c.nombre}${c.ppu ? ` ${c.ppu}` : ''} → no (${motivo})`);
   }
 
+  /// Clave de la partida: una por pistola + bus + inicio del operativo (sin puntos: va como campo de Firestore).
+  #claveOdo(c) {
+    return `${c.nombre}|${c.ppu}|${c.desde}`;
+  }
+
+  /// Entradas de la decisión; si el GPS del bus no sirve agrega la partida del odómetro (carga el mapa 1 vez por corrida).
+  async #entradasConOdo(c, datos, ahora) {
+    const e = this.#entradas(c, datos);
+    if (!c.ppu || !gpsInutil(e.digicarBus, e.fallasBus, ahora)) return e;
+    if (!this.odoPartidas) {
+      this.odoPartidas = new Map();
+      try {
+        const m = (await this.db.doc('privado/marqLiberarOdo').get()).data()?.partidas ?? {};
+        for (const [k, x] of Object.entries(m)) if (x?.km != null && ahora - x.en < ODO_GUARDAR_MS) this.odoPartidas.set(k, x);
+      } catch (err) {
+        this.log(`Marquesinas liberar: no pude leer las partidas de odómetro (${recorteSeguro(err?.message, 80)})`);
+      }
+    }
+    return { ...e, odoPartida: this.odoPartidas.get(this.#claveOdo(c))?.km ?? null };
+  }
+
+  /// Anota el odómetro de partida (memoria + privado/marqLiberarOdo). No lanza.
+  async #anotarOdo(c, km, ahora) {
+    this.odoPartidas.set(this.#claveOdo(c), { km, en: ahora });
+    for (const [k, x] of [...this.odoPartidas]) if (ahora - x.en >= ODO_GUARDAR_MS) this.odoPartidas.delete(k);
+    try {
+      await this.db.doc('privado/marqLiberarOdo').set({ partidas: Object.fromEntries(this.odoPartidas) });
+    } catch (e) {
+      this.log(`Marquesinas liberar: no pude guardar la partida de odómetro (${recorteSeguro(e?.message, 80)})`);
+    }
+  }
+
   async #una(c, modo, datos, ids, releer, ahora) {
-    const d = decidirLiberacion({ ...this.#entradas(c, datos), ahora });
+    const entradas = await this.#entradasConOdo(c, datos, ahora);
+    const d = decidirLiberacion({ ...entradas, ahora });
+    if (d.anotarOdo) await this.#anotarOdo(c, entradas.digicarBus.odometro, ahora);
     if (!d.liberar) return this.#anotarNo(c, d.motivo);
     this.ultimoMotivo.delete(c.nombre);
     const quien = `${c.nombre}${c.ppu ? ` ${c.ppu}` : ''}`;
 
     if (modo === 'simular') {
-      const clave = `${c.nombre}|${c.ppu}|${c.desde}`;
+      const clave = this.#claveOdo(c);
       if (this.simuladas.has(clave)) return;
       this.simuladas.add(clave);
       this.log(`Marquesinas liberar: ${quien} → simulada (${d.motivo})`);
@@ -342,7 +411,7 @@ export class Liberador {
     );
     this.modo = { valor: ['simular', 'activo'].includes(cfg.modo) ? cfg.modo : 'apagado', en: ahora };
     if (cfg.modo !== 'activo') return this.#anotarNo(c, 'el modo ya no es activo');
-    const d2 = decidirLiberacion({ ...this.#entradas(c, { ...datos, dhemax: dhemaxNuevo }), ahora: this.ahora() });
+    const d2 = decidirLiberacion({ ...await this.#entradasConOdo(c, { ...datos, dhemax: dhemaxNuevo }, this.ahora()), ahora: this.ahora() });
     if (!d2.liberar) return this.#anotarNo(c, `cambió justo antes de mandar: ${d2.motivo}`);
 
     const tope = await this.#topes(c.nombre, ahora);
