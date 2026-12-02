@@ -8,13 +8,18 @@
 //
 // Reglas (decisión del usuario, 02-12; ver decidirLiberacion):
 //   1. estado 6 (operativo) de la página, sin deshabilitar. Con bus o sin bus asignado.
-//   2. desconectada: el cargador (Dhemax, dhemax/hoy.vivo) dice 'Available', en línea (conectado) y sin alarma, con
-//      lectura (`vivoEn`) posterior al fin de la carga. El robot de Dhemax escribe al tiro (máx. 1/min) cada vez que una
-//      pistola se enchufa o desenchufa, así que un vivo sin cambios + robot vivo (config/dhemax.ultimaSync ≤ 12 min,
-//      dhemax/hoy.ok true y sin pausa de login) = estado vigente. Si algo de eso falla → "no se sabe".
+//   2. desconectada: el cargador (Dhemax, dhemax/hoy.vivo) dice 'Available', en línea (conectado) y sin alarma.
+//      NO se exige un dato posterior al fin de la carga (03-12): dhemax/hoy solo se escribe cuando una pistola se
+//      enchufa o desenchufa (máx. 1/min), con cargas nuevas o en el control de cada 30 min; una pistola que ya estaba
+//      Available no recibe dato nuevo y esperarlo demoraba hasta 30 min. Lo que garantiza que un enchufe posterior se
+//      habría escrito es que el robot esté vivo: config/dhemax.ultimaSync ≤ 12 min, dhemax/hoy.ok true y sin pausa de
+//      login. Un vivo sin cambios + robot vivo = estado vigente. Si algo de eso falla → "no se sabe".
+//      Riesgo aceptado: otro bus enchufado sin que el robot lo haya escrito aún (< ~1 min); se cubre con la relectura
+//      de dhemax/hoy justo antes de mandar.
 //      El connectorStatus de Marquesinas NO sirve: dice "Disponible" en todos los estados 6 (HAR 02-12: 66 de 66).
 //      Si no se sabe con certeza → no se libera.
-//   3. lleva ≥ MIN_OPERATIVO_MIN min en operativo.
+//   3. mínimo en operativo: con bus 60 s (solo anti-parpadeo: el patio a veces alterna operativo↔disponible en 1 min;
+//      lo que confirma la salida es el GPS/odómetro posterior); sin bus 4 min (solo lo confirma Dhemax).
 //   4. con bus: digiCAR lo ubica FUERA de la marquesina (≥ FUERA_MARQUESINA_M de las filas de pistola_gps.mjs) con
 //      una posición válida, posterior al fin de la carga y de ≤ 10 min, sin falla GPS_PEGADO/SIN_DATOS/SIN_GPS.
 //      Salida a servicio (digiCAR/planillón, incluso FTS) se anota en el motivo, pero lo que decide es la posición:
@@ -26,10 +31,12 @@
 // Login rechazado: pausa de 1 h persistente (privado/pausa_marqLiberar, pausa_login.mjs) + aviso en `errores`.
 //
 // Interruptor: config/liberarPistolas { modo: 'apagado' | 'simular' | 'activo', ultimas: [...] } (sin documento = apagado).
-// Lecturas de Firestore: solo si hay una candidata (operativa ≥ 4 min): config/liberarPistolas como mucho cada 5 min y,
-// si el modo no es apagado, digicar/flota + digicar/fallas + planillon/hoy + dhemax/hoy como mucho cada 3 min.
-// Peor caso (una candidata sin liberar durante los 20 h de turno): ~20 h × 20 pasadas × 4 + 240 ≈ 1.800 lecturas/día;
-// lo normal son decenas. Escrituras: 2 por liberación (registro + resumen) y 2 más al confirmar, más los topes.
+// Lecturas de Firestore: solo si hay una candidata (con bus ≥ 60 s en operativo, sin bus ≥ 4 min): config/liberarPistolas
+// como mucho cada 5 min y, si el modo no es apagado, digicar/flota + digicar/fallas + planillon/hoy + dhemax/hoy +
+// config/dhemax (5 docs) como mucho cada 3 min, o cada 1 min mientras haya una candidata CON BUS que lleve ≤ 15 min en
+// operativo (pasados 15 min vuelve al ciclo de 3 min). Costo extra: ≤ ~15 lecturas × 5 docs = ~75 por episodio. Además se relee de inmediato apenas una candidata con bus
+// cumple 60 s si la última lectura es anterior. Peor caso (una candidata sin liberar las 20 h de turno): el de antes,
+// ~1.800 lecturas/día más ~75 por cada episodio nuevo con bus; lo normal son decenas a pocas centenas. Escrituras: 2 por liberación (registro + resumen) y 2 más al confirmar, más los topes.
 
 import { esRechazoLogin, guardarPausa, leerPausa } from './pausa_login.mjs';
 import { esErrorDeRed } from './dhemax_api.mjs';
@@ -40,7 +47,8 @@ export const BASE = 'http://186.67.130.114:8091/api/v2';
 /// Lista cerrada de rutas de órdenes (método + ruta). El login es aparte (ruta fija, solo para obtener el token).
 export const RUTAS = new Set(['POST marquesinas/puesto/libera']);
 
-export const MIN_OPERATIVO_MIN = 4; // minutos mínimos en operativo (con o sin bus)
+export const MIN_OPERATIVO_CON_BUS_MS = 60000; // con bus: solo anti-parpadeo; la prueba de salida es el GPS/odómetro
+export const MIN_OPERATIVO_SIN_BUS_MS = 4 * 60000; // sin bus: solo confirma Dhemax, se espera más
 export const POS_MAX_MS = 10 * 60000; // la posición del bus debe ser de hace menos de esto
 export const ROBOT_MAX_MS = 12 * 60000; // el robot de Dhemax late (config/dhemax.ultimaSync) al menos cada 10 min
 const ROBOT_PAUSA = 'marqLiberar'; // clave de la pausa de login (privado/pausa_marqLiberar)
@@ -48,6 +56,8 @@ export const FUERA_MARQUESINA_M = 40; // a esta distancia de las filas el bus ya
 export const ENTRE_INTENTOS_MS = 10 * 60000; // máximo 1 intento por pistola cada 10 min
 export const MAX_POR_HORA = 15;
 export const LEER_DATOS_MS = 3 * 60000;
+export const VENTANA_RAPIDA_MS = 15 * 60000; // pasado esto la candidata con bus vuelve al ciclo de 3 min (bus con GPS pegado olvidado)
+export const LEER_DATOS_CON_BUS_MS = 60000; // mientras haya una candidata con bus (digicar/flota se escribe cada ~3 min, pero la salida puede quedar escrita antes)
 export const LEER_CONFIG_MS = 5 * 60000;
 export const MAX_REGISTRO = 200;
 export const MAX_ULTIMAS = 20;
@@ -95,7 +105,8 @@ function salioDespues(real, desde, ahora) {
 export function decidirLiberacion({ pistola, dhemaxVivo = null, digicarBus = null, fallasBus = null, planillonBus = null, odoPartida = null, ahora }) {
   if (pistola?.estado !== 'operativo' || pistola?.codigo !== 6) return no('no está en operativo');
   const enOperativo = ahora - (pistola.desde ?? ahora);
-  if (enOperativo < MIN_OPERATIVO_MIN * 60000) return no(`lleva menos de ${MIN_OPERATIVO_MIN} min en operativo`);
+  const minimo = pistola.ppu ? MIN_OPERATIVO_CON_BUS_MS : MIN_OPERATIVO_SIN_BUS_MS;
+  if (enOperativo < minimo) return no(`lleva menos de ${minimo / 60000} min en operativo`);
 
   // 2. Desconectada: solo el cargador lo dice con certeza.
   const v = dhemaxVivo;
@@ -104,8 +115,6 @@ export function decidirLiberacion({ pistola, dhemaxVivo = null, digicarBus = nul
   if (v.ok !== true) return sinSaber('Dhemax con falla');
   if (v.pausaHasta != null && v.pausaHasta > ahora) return sinSaber('Dhemax en pausa');
   if (v.robotEn == null || ahora - v.robotEn > ROBOT_MAX_MS) return sinSaber('el robot de Dhemax no está al día');
-  if (v.vivoEn == null) return sinSaber('sin hora de la lectura del cargador');
-  if (v.vivoEn < pistola.desde) return sinSaber('dato del cargador anterior al fin de la carga');
   if (v.conectado !== true) return sinSaber('cargador sin conexión');
   if (v.error) return sinSaber('alarma del cargador');
   if (!/^available$/i.test(v.estado)) return no(`sigue enchufado (cargador: ${String(v.estado).replace(/[^\w ]/g, '').slice(0, 20)})`);
@@ -263,7 +272,7 @@ export class Liberador {
     await this.#confirmar(pistolas, ahora);
     if (ahora < this.pausadoHasta) return;
 
-    // Candidatas: operativas (estado 6, no deshabilitadas) hace ≥ MIN_OPERATIVO_MIN min, con o sin bus.
+    // Candidatas: operativas (estado 6, no deshabilitadas) hace ≥ 60 s con bus o ≥ 4 min sin bus.
     const candidatas = [];
     const vigentes = new Set();
     for (const [nombre, p] of Object.entries(pistolas)) {
@@ -276,7 +285,8 @@ export class Liberador {
         v = { ppu, desde: b?.pistola === nombre && b.desde ? b.desde : ahora };
         this.vistos.set(nombre, v);
       }
-      if (ahora - v.desde >= MIN_OPERATIVO_MIN * 60000) candidatas.push({ nombre, ppu, desde: v.desde, codigo: 6, estado: 'operativo' });
+      const minimo = ppu ? MIN_OPERATIVO_CON_BUS_MS : MIN_OPERATIVO_SIN_BUS_MS;
+      if (ahora - v.desde >= minimo) candidatas.push({ nombre, ppu, desde: v.desde, codigo: 6, estado: 'operativo' });
     }
     for (const n of [...this.vistos.keys()]) {
       if (vigentes.has(n)) continue;
@@ -294,7 +304,11 @@ export class Liberador {
         if (p) this.pausadoHasta = p;
         if (p) return;
       }
-      const datos = await this.#leerDatos(ahora);
+      // Con bus se lee más seguido (1 min) y, si la última lectura es anterior a que alguna candidata con bus cumpliera
+      // su minuto, se relee ya (no espera al ciclo).
+      const conBus = candidatas.filter((c) => c.ppu && ahora - c.desde <= VENTANA_RAPIDA_MS);
+      const cumple = conBus.length ? Math.max(...conBus.map((c) => c.desde + MIN_OPERATIVO_CON_BUS_MS)) : 0;
+      const datos = await this.#leerDatos(ahora, conBus.length ? LEER_DATOS_CON_BUS_MS : LEER_DATOS_MS, cumple);
       for (const c of candidatas) await this.#una(c, modo, datos, ids, releer, ahora);
     } catch (e) {
       this.log(`Marquesinas liberar: falló (${recorteSeguro(e?.message, 80)})`);
@@ -309,8 +323,8 @@ export class Liberador {
     return this.modo.valor;
   }
 
-  async #leerDatos(ahora) {
-    if (this.datos && ahora - this.datos.en < LEER_DATOS_MS) return this.datos;
+  async #leerDatos(ahora, intervalo = LEER_DATOS_MS, cumple = 0) {
+    if (this.datos && ahora - this.datos.en < intervalo && this.datos.en >= cumple) return this.datos;
     const leer = async (p) => (await this.db.doc(p).get()).data() ?? {};
     const [flota, fallas, planillon, dhemax, dhemaxRobot] = await Promise.all(
       ['digicar/flota', 'digicar/fallas', 'planillon/hoy', 'dhemax/hoy', 'config/dhemax'].map(leer),
