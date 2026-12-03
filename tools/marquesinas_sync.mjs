@@ -32,6 +32,7 @@ import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from 
 import { Liberador } from './marquesinas_liberar.mjs';
 import { Marcador, ajustesDePistola } from './marquesinas_marcar.mjs';
 import { Sincronizador } from './marquesinas_sincronizar.mjs';
+import { CORTE_MIN, SeguimientoCorte } from './patio_cortes.mjs';
 
 const BASE = 'http://186.67.130.114:8091/api/v2';
 const TERMINAL = 6; // Camilo Henríquez
@@ -345,6 +346,17 @@ function minutosHastaFinVentana(d = new Date()) {
   return 0;
 }
 
+/// Inicio (ms) de la ventana de lectura actual, o null si está fuera de ella.
+function inicioVentanaActual(d = new Date()) {
+  const hm = hmChile(d);
+  const min = Math.floor(hm / 100) * 60 + (hm % 100);
+  let desdeInicio = null;
+  if (hm >= 815 && hm < 1815) desdeInicio = min - (8 * 60 + 15);
+  else if (hm >= 2145) desdeInicio = min - (21 * 60 + 45);
+  else if (hm < 745) desdeInicio = min + 24 * 60 - (21 * 60 + 45);
+  return desdeInicio == null ? null : d.getTime() - desdeInicio * 60000;
+}
+
 const horaChile = (d = new Date()) =>
   d.toLocaleTimeString('es-CL', { timeZone: 'America/Santiago', hour12: false });
 
@@ -395,11 +407,70 @@ export async function correrMarquesinas({
   const refEstado = escribe ? db.doc('marquesinas/estado') : null;
   const refCurva = escribe ? db.doc('config/curvaCarga') : null;
 
+  // Cortes de acceso (patio_cortes.mjs): solo en loop. 2 lecturas por corrida: marquesinas/estado (también lo usa más
+  // abajo) y privado/patioCorte (corte en curso de una corrida anterior). Nunca lanzan.
+  const rastrea = escribe && vueltas == null;
+  const previo = escribe ? (await refEstado.get()).data() ?? {} : {};
+  const finPorVentana = respetarHorario && escala === 1 && minutosHastaFinVentana() <= minutos;
+  let seg = null;
+  const aplicarCorte = async (a) => {
+    if (!a) return;
+    try {
+      const ts = (ms) => FS.Timestamp.fromMillis(ms);
+      if (a.accion === 'dejar') {
+        await db.doc('privado/patioCorte').set({ abierto: { mes: a.mes, id: a.id, desde: ts(a.desde) }, ultimaMala: ts(a.ultimaMala) });
+        return;
+      }
+      const dato = a.accion === 'abrir'
+        ? { desde: ts(a.desde), hasta: null, motivo: a.motivo, aprox: a.aprox, finVentana: false, turnos: a.turnos }
+        : { desde: ts(a.desde), hasta: ts(a.hasta), finVentana: a.finVentana, turnos: a.turnos, ...(a.hastaAprox ? { hastaAprox: true } : {}) };
+      await db.doc(`patioCortes/${a.mes}`).set(
+        { cortes: { [a.id]: dato }, actualizado: FS.FieldValue.serverTimestamp() }, { merge: true });
+      await db.doc('privado/patioCorte').set(
+        a.accion === 'abrir'
+          ? { abierto: { mes: a.mes, id: a.id, desde: ts(a.desde) }, ultimaMala: ts(a.ultimaMala) }
+          : { abierto: null });
+      console.log(a.accion === 'abrir'
+        ? `Marquesinas: corte del patio abierto (${a.motivo}).`
+        : `Marquesinas: corte del patio cerrado (${Math.round((a.hasta - a.desde) / 60000)} min${a.motivo ? `, ${a.motivo}` : ''}).`);
+    } catch (e) {
+      console.warn('Marquesinas: no se pudo registrar el corte del patio:', e.message);
+    }
+  };
+  if (rastrea) {
+    try {
+      const doc = (await db.doc('privado/patioCorte').get()).data() ?? {};
+      const ab = doc.abierto ?? null;
+      seg = new SeguimientoCorte({
+        ultimoBueno: aMs(previo.actualizado), inicioVentana: inicioVentanaActual() ?? inicio,
+        abierto: ab?.id && ab?.mes && aMs(ab.desde)
+          ? { mes: ab.mes, id: ab.id, desde: aMs(ab.desde), ultimaMala: aMs(doc.ultimaMala) } : null,
+      });
+    } catch (e) {
+      console.warn('Marquesinas: no se pudo leer el corte del patio en curso:', e.message);
+    }
+  }
+  const terminarCorte = async () => {
+    if (seg) await aplicarCorte(seg.terminar(finMs, finPorVentana && Date.now() >= finMs - 60000));
+  };
+
   // Si rechazaron el login 3 veces seguidas, hay 1 h de pausa: espera dentro de la corrida y no intenta.
-  if (escribe && await respetarPausa(db, 'marquesinas', finMs, { esperar: vueltas == null })) return;
+  // La pausa cuenta como sin acceso (motivo login): al dormir se anota y, si pasan CORTE_MIN min, se abre el corte.
+  const dormirPausa = async (ms) => {
+    const dormir = (m) => new Promise((r) => setTimeout(r, Math.max(0, m)));
+    if (!seg) return dormir(ms);
+    await aplicarCorte(seg.mala(Date.now(), 'login'));
+    const primero = Math.min(ms, CORTE_MIN * 60000);
+    await dormir(primero);
+    await aplicarCorte(seg.mala(Date.now(), 'login'));
+    await dormir(ms - primero);
+  };
+  if (escribe && await respetarPausa(db, 'marquesinas', finMs, { esperar: vueltas == null, dormir: dormirPausa })) {
+    await terminarCorte();
+    return;
+  }
 
   // Lo último guardado (una sola lectura por corrida; después todo sigue en memoria).
-  const previo = escribe ? (await refEstado.get()).data() ?? {} : {};
   let antes = desdeFirestore(previo.buses);
   let curva = null; // se lee recién cuando haya muestras
   let muestrasPendientes = [];
@@ -463,6 +534,7 @@ export async function correrMarquesinas({
           fallosLogin++;
           if (e.rechazo) rechazosLogin++;
           e.login = true;
+          if (seg) await aplicarCorte(seg.mala(Date.now(), e.rechazo ? 'login' : 'red'));
           throw e;
         }
       }
@@ -479,6 +551,8 @@ export async function correrMarquesinas({
       fallosLectura = 0;
       const { pistolas, buses } = lectura;
       const ahoraMs = Date.now();
+      // Lectura ok con pistolas = acceso bueno (cierra un corte); sin ninguna = corte por 'vacio'.
+      if (seg) await aplicarCorte(Object.keys(pistolas).length ? seg.buena(ahoraMs) : seg.mala(ahoraMs, 'vacio'));
       muestrasPendientes.push(...completar(buses, antes, ahoraMs, escala));
       antes = buses;
       await bitacora.registrar(pistolas, ahoraMs); // nunca lanza
@@ -564,6 +638,7 @@ export async function correrMarquesinas({
         }
       } else {
         fallosLectura++;
+        if (seg && !(e.vencido && fallosLectura === 1)) await aplicarCorte(seg.mala(Date.now(), 'red'));
         console.warn(`[${horaChile()}] Marquesinas: ${e.vencido ? 'el token venció' : 'falló la lectura'} ` +
           `(${fallosLectura}/${MAX_FALLOS_LECTURA}):`, e.message);
         fatal = fallosLectura >= MAX_FALLOS_LECTURA;
@@ -571,6 +646,7 @@ export async function correrMarquesinas({
       // Con una sola lectura pedida (sin --loop) se avisa al tiro, como antes.
       const ultima = vueltas != null && n >= vueltas && !(e.vencido && fallosLectura === 1);
       if (fatal || ultima) {
+        await terminarCorte();
         await guardarCurva('antes de salir').catch(() => {});
         await bitacora.flush(Date.now(), true);
         throw e;
@@ -586,6 +662,7 @@ export async function correrMarquesinas({
 
   marcador?.detener();
   sincronizador?.detener();
+  await terminarCorte();
   await guardarCurva('al terminar');
   await bitacora.flush(Date.now(), true);
   const dur = Math.round((Date.now() - inicio) / T.min);
