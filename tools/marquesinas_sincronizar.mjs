@@ -109,6 +109,7 @@ export class Sincronizador {
   /// Datos validados de un pedido de iniciar ya enviado, o null.
   #validar(d) {
     if (d?.accion !== 'iniciar' || d?.estado !== 'ok') return null;
+    if (d.ppuFuente === 'sin') return null; // iniciada sin patente (03-12): no se sincroniza con SGDC
     if (!PISTOLAS.includes(d.pistola) || typeof d.ppu !== 'string' || !PPU.test(d.ppu)) return null;
     const fecha = ms(d.fecha);
     const en = ms(d.en);

@@ -13,7 +13,7 @@
 // privado/dhemaxTopes): iniciar 1 por pistola cada 30 s y 20 por hora; detener (reenviable hasta que Dhemax confirme, 02-12)
 // 1 por pistola cada 10 s y 60 por hora, y si el vivo (< 90 s) ya no la ve cargando queda ok 'ya detenida'. Cada orden queda en
 // privado/dhemaxOrdenes (la confirmación por pistola también, aunque otro pedido pise el documento).
-// Pedidos de más de 2 min no se atienden. Iniciar exige `ppu` (patente) y `ppuFuente` ('sgdc' | 'semaforo'): sin patente
+// Pedidos de más de 2 min no se atienden. Iniciar exige `ppu` (patente) y `ppuFuente` ('sgdc' | 'semaforo', o 'sin' sin ppu: 03-12): sin patente
 // conocida no se inicia (rechazado: 'falta la patente'). Campos propios que agrega el robot del patio (marquesinas_sync):
 // `sgdc` (sincronización en Marquesinas) y `dobleCheck`; el robot Dhemax nunca los toca (solo update de sus campos).
 // El log de GitHub Actions es público: solo acción + pistola + resultado (nunca nombres, PPU, token ni respuesta).
@@ -41,7 +41,11 @@ export const FUENTES_PPU = ['sgdc', 'semaforo']; // de dónde salió la patente 
 const PATENTE = /^[A-Z0-9]{5,7}$/;
 
 /// ¿El pedido de iniciar trae patente válida y su fuente? (Sin patente no se inicia: decisión del usuario, 02-12.)
-export const patenteValida = (d) => typeof d?.ppu === 'string' && PATENTE.test(d.ppu) && FUENTES_PPU.includes(d.ppuFuente);
+/// Excepción (03-12, selector del admin en la Grilla SGDC): ppuFuente 'sin' y sin ppu (con ppu se rechaza).
+export const patenteValida = (d) =>
+  d?.ppuFuente === 'sin'
+    ? d.ppu == null
+    : typeof d?.ppu === 'string' && PATENTE.test(d.ppu) && FUENTES_PPU.includes(d.ppuFuente);
 
 // Constantes del inicio: IGUAL QUE LA PÁGINA DE DHEMAX (HAR 01-12). La web manda siempre estos mismos valores
 // (el perfil de carga no es OCPP válido: "Negative", "DDD"); no se inventa ninguno.
