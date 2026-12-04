@@ -445,6 +445,8 @@ async function pasada({ hacerSgdc, hacerTaller, probar = false }) {
   // Corrección automática del turno en curso (si el admin la dejó activada). Va DESPUÉS del cierre:
   // así el cierre no se lleva a su foto cargas del turno nuevo, ni las borra al limpiar.
   if (sgdc && !probar) fallo = (await corregir(sgdc)) || fallo;
+  // Quitar OT a los buses que volvieron a cargar aquí (interruptor config/autoOT; no marca fallo).
+  if (sgdc && !probar) await quitarOT(sgdc);
   // (Las propuestas de incidencia con Dhemax van solo en la pasada de las :40: una vez por hora basta y cada una
   // lee los 48 buses.)
   // Revisión de los turnos ya cerrados contra el SGDC (solo avisa; va al final, con todo ya corregido).
@@ -529,6 +531,17 @@ async function corregirTaller() {
     console.error('Falló la corrección automática del taller:', e.message);
     await anotarError(e, 'robot taller').catch(() => {});
     return true;
+  }
+}
+
+/// Quita el OT a los buses que volvieron a cargar en Camilo Henríquez (config/autoOT). Nunca tumba el vigilante.
+async function quitarOT(sgdc) {
+  try {
+    const { autoQuitarOT } = await import('./auto_ot.mjs');
+    await autoQuitarOT(db, sgdc.cargas, { leerBuses: leerBuses() });
+  } catch (e) {
+    console.error('Falló quitar OT:', e.code ?? e.name); // el detalle va a errores, no al log público
+    if (!esRed(e)) await anotarError(e, 'robot SGDC').catch(() => {});
   }
 }
 
