@@ -16,6 +16,8 @@ import { PEDIDOS, escucharPedidos } from './pedidos.mjs';
 import { iniciarSemaforoVivo, lineaSemaforoVivo } from './semaforo_vivo.mjs';
 import { leerFlota } from './flota_ppus.mjs';
 import { corridaActiva, lanzarWorkflow } from './github_respaldo.mjs';
+import { SeguimientoCorte, aplicarCorteCompartido, finVentanaAnterior, leerCorteAbierto } from './patio_cortes.mjs';
+import { sondear } from './patio_sonda.mjs';
 
 const TERMINAL = 'Camilo Henriquez';
 const aqui = dirname(fileURLToPath(import.meta.url));
@@ -449,6 +451,8 @@ async function pasada({ hacerSgdc, hacerTaller, probar = false }) {
   if (sgdc && !probar) fallo = (await revisar(sgdc)) || fallo;
   // Cuadra (asistente de lo anotado contra cargadores/SGDC/patio/digiCAR): al final, con todo ya corregido.
   if (sgdc && !probar) fallo = (await cuadra(sgdc)) || fallo;
+  // Lista "Carga offline" de los cortes del patio ya cerrados (nunca tumba la pasada).
+  if (sgdc && !probar) await cargaOffline(sgdc);
   return { fallo, sgdc };
 }
 
@@ -476,6 +480,16 @@ async function cuadra(sgdc) {
     console.error('Falló Cuadra:', e.message);
     await anotarError(e, 'robot SGDC').catch(() => {}); // un solo aviso por mensaje y día (id por hash)
     return true;
+  }
+}
+
+/// Carga offline de los cortes del patio (lista para gerencia + aviso). No marca fallo: nunca tumba el vigilante.
+async function cargaOffline(sgdc) {
+  try {
+    const { cargaOfflineSiToca } = await import('./carga_offline.mjs');
+    await cargaOfflineSiToca(db, { sgdc });
+  } catch (e) {
+    console.error('Falló la carga offline:', e.message);
   }
 }
 
@@ -629,6 +643,47 @@ async function revisarRobotsEnVivo() {
   return lanzados;
 }
 
+// ------------------------------------------------------------ Sonda del patio (señal propia de "posible corte")
+// Cada 4 min, dentro del horario en vivo, un GET sin credenciales a Marquesinas: si no responde 10 min seguidos se abre un
+// corte con fuente 'sonda' en patioCortes/AAAA-MM (privado/patioSonda guarda el abierto para que otro vigilante lo herede).
+// Costo: 0 lecturas por sonda; 1 lectura al arrancar el vigilante; escrituras solo al abrir/cerrar (2+2). Nunca lanza.
+let sondaSeg = null; // SeguimientoCorte de la sonda (null = no creado o sin Firestore)
+let sondaFS = null;
+
+async function iniciarSonda() {
+  if (!db || sondaSeg) return;
+  try {
+    sondaFS = await import('firebase-admin/firestore');
+    sondaSeg = new SeguimientoCorte({ abierto: await leerCorteAbierto(db, 'sonda') });
+  } catch (e) {
+    sondaSeg = null;
+    console.warn('Sonda patio: no se pudo leer el corte en curso:', e.message);
+  }
+}
+
+const aplicarCorteSonda = (a) => aplicarCorteCompartido({ db, FS: sondaFS, fuente: 'sonda', etiqueta: 'Sonda patio' }, a);
+
+/// Una sonda: dentro del horario sondea y alimenta el seguimiento; al salir del horario cierra el corte abierto.
+async function sondaPatio(ahora = new Date()) {
+  try {
+    if (!db) return '';
+    if (!sondaSeg) await iniciarSonda();
+    if (!sondaSeg) return '';
+    if (!enHorarioEnVivo(ahora)) {
+      // Cierra en el fin real de la ventana (la sonda puede llegar hasta 4 min tarde).
+      await aplicarCorteSonda(sondaSeg.terminar(finVentanaAnterior(ahora.getTime()) ?? ahora.getTime(), true));
+      return '';
+    }
+    const r = await sondear();
+    await aplicarCorteSonda(r.estado === 'ok' ? sondaSeg.buena(ahora.getTime()) : sondaSeg.mala(ahora.getTime(), 'red'));
+    await aplicarCorteSonda(sondaSeg.dejarSiToca()); // con el corte abierto guarda ultimaMala cada ~20 min (1 escritura)
+    return r.estado === 'ok' ? `sonda patio: responde (${r.ms}ms)` : `sonda patio: no responde (${r.motivo})`;
+  } catch (e) {
+    console.warn('Sonda patio: falló (se ignora):', e.message);
+    return '';
+  }
+}
+
 /// Atiende un pedido de la app (robot/pedido*): lanza su workflow. Nunca tumba al vigilante.
 async function atenderPedido(nombre) {
   if (!process.env.GH_TOKEN || !process.env.GITHUB_REPOSITORY) return;
@@ -714,6 +769,7 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
         fallo = (await corregir(sgdc)) || fallo;
         fallo = (await proponer(sgdc.cargas)) || fallo;
         fallo = (await cuadra(sgdc)) || fallo;
+        await cargaOffline(sgdc);
         hizo.push('pasada de las :40 (con el SGDC recién traído)');
       } else {
         const r = await pasada({ hacerSgdc: true, hacerTaller: true });
@@ -735,6 +791,8 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
       } catch (e) {
         console.warn(`[${h.texto}] No se pudo revisar los robots en vivo (patio, digiCAR, planillón):`, e.message);
       }
+      const txtSonda = await sondaPatio();
+      if (txtSonda) hizo.push(txtSonda);
     }
     console.log(`[${h.texto}] ${hizo.length ? hizo.join(' · ') : 'sin datos nuevos'}`);
     const espera = cadaMin * 60000 * escala - (Date.now() - t0);
@@ -742,6 +800,8 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
     await new Promise((ok) => setTimeout(ok, Math.max(0, espera)));
   }
   cerrarPedidos();
+  // La corrida termina con un corte de la sonda abierto: deja su última falla para que la siguiente lo acote bien.
+  if (sondaSeg) await aplicarCorteSonda(sondaSeg.terminar(null, false)).catch(() => {});
   if (semaforoVivo) {
     semaforoVivo.detener();
     console.log(lineaSemaforoVivo(semaforoVivo.estadisticas()));

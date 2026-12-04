@@ -19,6 +19,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { recorteSeguro } from './log_seguro.mjs';
 import { Bitacora } from './bitacora.mjs';
+import { SerieDigicar } from './digicar_serie.mjs';
 import { leerFlota } from './flota_ppus.mjs';
 import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelDia } from './digicar_fallas.mjs';
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
@@ -672,6 +673,9 @@ export async function correrDigicarEnVivo({
   // Bitácora del turno (privado/bitacora_*_digicar): 1 lectura aquí y escrituras agrupadas cada 5 min.
   const bitacora = new Bitacora({ db, tipo: 'digicar', anotarError: (e) => anotarErrorDigicar(db, e), escala });
   await bitacora.iniciar();
+  // Serie de posición/odómetro del turno (digicarSerie/<turno>): 1 lectura por corrida, ~4 escrituras/h (ver digicar_serie.mjs).
+  const serie = new SerieDigicar({ db, FieldValue });
+  await serie.iniciar(Date.now());
   // Registro de fallas (digicar/fallas): 1 lectura del registro y 1 del reporte de taller por corrida.
   const fallas = await iniciarFallas(db);
   // Vueltas (digicar/vueltas): 1 lectura por corrida; se escribe al cerrar vueltas (agrupado, máx. 1 cada 5 min).
@@ -744,6 +748,8 @@ export async function correrDigicarEnVivo({
       pasadaAnteriorMs = ahoraMs;
       await pasadaVueltas({ db, vueltas, buses, previos, ahoraMs, FieldValue }); // nunca lanza
       await bitacora.registrar(buses, ahoraMs); // nunca lanza
+      serie.registrar(buses, ahoraMs);
+      await serie.guardar(ahoraMs); // nunca lanza
       await pasadaFallas({ db, fallas, flota, mios, buses, ahoraMs, FieldValue }); // nunca lanza
       await pasadaSalud({ db, salud, mios, ahoraMs, FieldValue }); // nunca lanza
       const fImp = firmaImportante(buses);
@@ -796,6 +802,7 @@ export async function correrDigicarEnVivo({
       }
       if (fatal) {
         await bitacora.flush(Date.now(), true);
+        await serie.guardar(Date.now(), true);
         await guardarVueltasAlFinal(db, vueltas, FieldValue);
         throw e;
       }
@@ -805,6 +812,7 @@ export async function correrDigicarEnVivo({
     await new Promise((r) => setTimeout(r, Math.max(0, T.cada - (Date.now() - t0))));
   }
   await bitacora.flush(Date.now(), true);
+  await serie.guardar(Date.now(), true);
   await guardarVueltasAlFinal(db, vueltas, FieldValue);
   const dur = Math.round((Date.now() - inicio) / T.min);
   console.log(`digiCAR: fin de la corrida · ${n} lecturas en ${dur} min · ${escrituras} escrituras.`);

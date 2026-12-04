@@ -43,7 +43,8 @@ import { esErrorDeRed } from './dhemax_api.mjs';
 import { recorteSeguro } from './log_seguro.mjs';
 import { ubicarGps } from './pistola_gps.mjs';
 
-export const BASE = 'http://186.67.130.114:8091/api/v2';
+import { BASE } from './marquesinas_base.mjs';
+export { BASE };
 /// Lista cerrada de rutas de órdenes (método + ruta). El login es aparte (ruta fija, solo para obtener el token).
 export const RUTAS = new Set(['POST marquesinas/puesto/libera']);
 

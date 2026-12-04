@@ -62,14 +62,26 @@ const CACHE_MS = 5 * MIN; // el vigilante vive ~55 min: sin esto la revisión us
 /// ¿Hay usuario y clave de Dhemax en esta corrida?
 export const hayDhemax = () => !!(process.env.DHEMAX_USUARIO && process.env.DHEMAX_CLAVE);
 
+/// Días de turno de Dhemax (AAAA-MM-DD) que hay que pedir para cargas que parten en [a, b) (ms): desde el día anterior a `a`
+/// hasta el día de `b`, todos los intermedios (tope 40 días).
+export function diasParaPedir(a, b) {
+  const dias = new Set();
+  for (let t = a - 86400000, n = 0; n < 40; t += 86400000, n++) {
+    dias.add(diaChile(new Date(Math.min(t, b))));
+    if (t >= b) break;
+  }
+  dias.add(diaChile(new Date(b)));
+  return [...dias];
+}
+
 /// Cargas de Dhemax que parten en [desde, hasta). Pide los días de turno que tocan (el día de turno de
 /// Dhemax incluye la madrugada siguiente), cada uno una sola vez por corrida. Lanza si Dhemax falla.
 export async function cargasDhemaxEntre(desde, hasta) {
   if (!hayDhemax()) throw new Error('Faltan DHEMAX_USUARIO / DHEMAX_CLAVE');
   sesion ??= new SesionDhemax(process.env.DHEMAX_USUARIO, process.env.DHEMAX_CLAVE);
   const a = ms(desde), b = ms(hasta);
-  const dias = new Set([diaChile(new Date(a - 86400000)), diaChile(new Date(a)), diaChile(new Date(b))]);
-  const listas = await Promise.all([...dias].map((d) => {
+  const dias = diasParaPedir(a, b);
+  const listas = await Promise.all(dias.map((d) => {
     if (!porDia.has(d) || Date.now() - porDia.get(d).t > CACHE_MS) {
       const p = sesion.cargasDelDia(d);
       p.catch(() => porDia.delete(d)); // si falla, que se pueda reintentar

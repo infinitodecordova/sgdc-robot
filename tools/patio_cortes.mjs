@@ -105,6 +105,16 @@ export class SeguimientoCorte {
     return { accion: 'abrir', mes, id, desde, ultimaMala: ahora, motivo: this.primerMotivo, aprox, finVentana: false, turnos: turnosDeIntervalo(desde, ahora) };
   }
 
+  /// Con el corte abierto y fallas que siguen, guarda `ultimaMala` cada `cadaMin` min (1 escritura; por si la corrida muere:
+  /// la siguiente acota el corte con esta hora y no con una vieja). Devuelve la acción 'dejar' o null.
+  dejarSiToca(cadaMin = 20) {
+    if (!this.abierto || this.ultimaMala == null) return null;
+    if (this.ultimaMala - (this.ultimaMalaGuardada ?? 0) < cadaMin * MIN) return null;
+    this.ultimaMalaGuardada = this.ultimaMala;
+    const { mes, id, desde } = this.abierto;
+    return { accion: 'dejar', mes, id, desde, ultimaMala: this.ultimaMala };
+  }
+
   /// La corrida termina. Con corte abierto y fin de ventana: lo cierra al fin de la ventana. Si no, queda abierto
   /// (acción 'dejar': guarda ultimaMala; la siguiente corrida lo cierra con su primera lectura buena).
   terminar(finVentanaMs, porFinDeVentana) {
@@ -119,5 +129,63 @@ export class SeguimientoCorte {
     this.abierto = null;
     const hasta = Math.max(desde, finVentanaMs);
     return { accion: 'cerrar', mes, id, desde, hasta, motivo, finVentana: true, turnos: turnosDeIntervalo(desde, hasta) };
+  }
+}
+
+// ------------------------------------------------------------ Escritura compartida (robot del patio y sonda)
+// Dos escritores abren/cierran cortes en patioCortes/AAAA-MM, cada uno con su documento privado (el corte en curso que
+// hereda la siguiente corrida): el robot del patio ('robot', privado/patioCorte) y la sonda del vigilante ('sonda',
+// privado/patioSonda). `set` con merge sobre `cortes.<id>`: dos escritores no se pisan el mapa. Cada corte guarda `fuente`.
+// Costo: 1 lectura del privado al arrancar; 2 escrituras al abrir y 2 al cerrar. Nunca lanzan.
+/// Fin (ms) de la ventana de lectura que acaba de terminar, para un instante fuera de ella: 07:45 (07:45–08:15) o 18:15
+/// (18:15–21:45) de ese día en Chile. Dentro de la ventana devuelve null.
+export function finVentanaAnterior(ms) {
+  const { hm } = partesChile(ms);
+  const min = Math.floor(hm / 100) * 60 + (hm % 100);
+  let fin;
+  if (hm >= 745 && hm < 815) fin = 7 * 60 + 45;
+  else if (hm >= 1815 && hm < 2145) fin = 18 * 60 + 15;
+  else return null;
+  return ms - (ms % 60000) - (min - fin) * 60000;
+}
+
+export const PRIVADO_POR_FUENTE = { robot: 'privado/patioCorte', sonda: 'privado/patioSonda' };
+
+const aMsFs = (v) => (v?.toMillis ? v.toMillis() : v instanceof Date ? v.getTime() : typeof v === 'number' ? v : null);
+
+/// Corte en curso heredado de una corrida anterior: { mes, id, desde, ultimaMala } o null.
+export async function leerCorteAbierto(db, fuente = 'robot') {
+  const doc = (await db.doc(PRIVADO_POR_FUENTE[fuente]).get()).data() ?? {};
+  const ab = doc.abierto ?? null;
+  const desde = aMsFs(ab?.desde);
+  return ab?.id && ab?.mes && desde ? { mes: ab.mes, id: ab.id, desde, ultimaMala: aMsFs(doc.ultimaMala) } : null;
+}
+
+/// Escribe la acción de `SeguimientoCorte` ('abrir' | 'cerrar' | 'dejar'). `etiqueta` encabeza el log (sin URL ni datos).
+export async function aplicarCorteCompartido({ db, FS, fuente = 'robot', etiqueta = 'Marquesinas' }, a) {
+  if (!a) return;
+  const privado = PRIVADO_POR_FUENTE[fuente];
+  try {
+    const ts = (ms) => FS.Timestamp.fromMillis(ms);
+    // La sonda nunca pisa un corte del robot del mismo minuto: su id lleva sufijo _s (sin repetirlo al cerrar uno heredado).
+    const id = fuente === 'sonda' && !a.id.endsWith('_s') ? `${a.id}_s` : a.id;
+    if (a.accion === 'dejar') {
+      await db.doc(privado).set({ abierto: { mes: a.mes, id, desde: ts(a.desde) }, ultimaMala: ts(a.ultimaMala) });
+      return;
+    }
+    const dato = a.accion === 'abrir'
+      ? { desde: ts(a.desde), hasta: null, motivo: a.motivo, aprox: a.aprox, finVentana: false, turnos: a.turnos, fuente }
+      : { desde: ts(a.desde), hasta: ts(a.hasta), finVentana: a.finVentana, turnos: a.turnos, fuente, ...(a.hastaAprox ? { hastaAprox: true } : {}) };
+    await db.doc(`patioCortes/${a.mes}`).set(
+      { cortes: { [id]: dato }, actualizado: FS.FieldValue.serverTimestamp() }, { merge: true });
+    await db.doc(privado).set(
+      a.accion === 'abrir'
+        ? { abierto: { mes: a.mes, id, desde: ts(a.desde) }, ultimaMala: ts(a.ultimaMala) }
+        : { abierto: null });
+    console.log(a.accion === 'abrir'
+      ? `${etiqueta}: corte del patio abierto (${a.motivo}).`
+      : `${etiqueta}: corte del patio cerrado (${Math.round((a.hasta - a.desde) / 60000)} min${a.motivo ? `, ${a.motivo}` : ''}).`);
+  } catch (e) {
+    console.warn(`${etiqueta}: no se pudo registrar el corte del patio:`, e.message);
   }
 }

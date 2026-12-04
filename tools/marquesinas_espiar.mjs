@@ -10,7 +10,7 @@
 import { appendFileSync } from 'node:fs';
 import readline from 'node:readline';
 
-const BASE = 'http://186.67.130.114:8091/api/v2';
+import { BASE } from './marquesinas_base.mjs';
 const TERMINAL = 6;
 const minutos = Number(process.argv[2] ?? 20);
 const archivo = process.argv[3] ?? 'espiar_marquesinas.jsonl';

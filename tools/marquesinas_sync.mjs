@@ -32,9 +32,10 @@ import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from 
 import { Liberador } from './marquesinas_liberar.mjs';
 import { Marcador, ajustesDePistola } from './marquesinas_marcar.mjs';
 import { Sincronizador } from './marquesinas_sincronizar.mjs';
-import { CORTE_MIN, SeguimientoCorte } from './patio_cortes.mjs';
+import { CORTE_MIN, SeguimientoCorte, aplicarCorteCompartido, leerCorteAbierto } from './patio_cortes.mjs';
 
-const BASE = 'http://186.67.130.114:8091/api/v2';
+import { BASE } from './marquesinas_base.mjs';
+export { BASE };
 const TERMINAL = 6; // Camilo Henríquez
 
 // Escrituras en Firestore (cada una = 1 lectura por celular con la app abierta).
@@ -413,38 +414,12 @@ export async function correrMarquesinas({
   const previo = escribe ? (await refEstado.get()).data() ?? {} : {};
   const finPorVentana = respetarHorario && escala === 1 && minutosHastaFinVentana() <= minutos;
   let seg = null;
-  const aplicarCorte = async (a) => {
-    if (!a) return;
-    try {
-      const ts = (ms) => FS.Timestamp.fromMillis(ms);
-      if (a.accion === 'dejar') {
-        await db.doc('privado/patioCorte').set({ abierto: { mes: a.mes, id: a.id, desde: ts(a.desde) }, ultimaMala: ts(a.ultimaMala) });
-        return;
-      }
-      const dato = a.accion === 'abrir'
-        ? { desde: ts(a.desde), hasta: null, motivo: a.motivo, aprox: a.aprox, finVentana: false, turnos: a.turnos }
-        : { desde: ts(a.desde), hasta: ts(a.hasta), finVentana: a.finVentana, turnos: a.turnos, ...(a.hastaAprox ? { hastaAprox: true } : {}) };
-      await db.doc(`patioCortes/${a.mes}`).set(
-        { cortes: { [a.id]: dato }, actualizado: FS.FieldValue.serverTimestamp() }, { merge: true });
-      await db.doc('privado/patioCorte').set(
-        a.accion === 'abrir'
-          ? { abierto: { mes: a.mes, id: a.id, desde: ts(a.desde) }, ultimaMala: ts(a.ultimaMala) }
-          : { abierto: null });
-      console.log(a.accion === 'abrir'
-        ? `Marquesinas: corte del patio abierto (${a.motivo}).`
-        : `Marquesinas: corte del patio cerrado (${Math.round((a.hasta - a.desde) / 60000)} min${a.motivo ? `, ${a.motivo}` : ''}).`);
-    } catch (e) {
-      console.warn('Marquesinas: no se pudo registrar el corte del patio:', e.message);
-    }
-  };
+  const aplicarCorte = (a) => aplicarCorteCompartido({ db, FS, fuente: 'robot', etiqueta: 'Marquesinas' }, a);
   if (rastrea) {
     try {
-      const doc = (await db.doc('privado/patioCorte').get()).data() ?? {};
-      const ab = doc.abierto ?? null;
+      const abierto = await leerCorteAbierto(db, 'robot');
       seg = new SeguimientoCorte({
-        ultimoBueno: aMs(previo.actualizado), inicioVentana: inicioVentanaActual() ?? inicio,
-        abierto: ab?.id && ab?.mes && aMs(ab.desde)
-          ? { mes: ab.mes, id: ab.id, desde: aMs(ab.desde), ultimaMala: aMs(doc.ultimaMala) } : null,
+        ultimoBueno: aMs(previo.actualizado), inicioVentana: inicioVentanaActual() ?? inicio, abierto,
       });
     } catch (e) {
       console.warn('Marquesinas: no se pudo leer el corte del patio en curso:', e.message);
