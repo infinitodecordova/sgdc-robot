@@ -70,6 +70,11 @@ robot no lea el patio no prueba que el patio estuviera caído: lo confirma el SG
 - Una carga tiene un solo dueño (un bus). Si el cargador se corta y sigue en la misma pistola, es una sola carga.
 - Niveles de prueba: **seguro** (varias fuentes coinciden), **propuesta** (falta alguna prueba pero nada se
   contradice), **dudoso** (las fuentes se contradicen o falta la patente).
+- Una corrección de % o pistola **no es segura** (queda como aviso 'dudoso', con el motivo al final del texto) si: la
+  sesión del cargador dura menos de 15 min o entrega menos de 15 kWh; sigue otra sesión del mismo bus (carga partida);
+  los kWh del SGDC difieren más de 20 % de los del cargador; o bajaría un % que ya llegó a meta bajo la meta (solo vale si el SGDC lo
+  confirma). Con la autocorrección apagada, Cuadra anota en `practica` lo
+  que habría corregido (modo práctica), sin tocar el semáforo.
 
 ## Dónde se arregla (solo menciona lo que corresponde)
 - **SEMÁFORO CH**: tarjeta del bus; botón "Anotar desde el patio" y los botones de propuesta del robot ("Anotar

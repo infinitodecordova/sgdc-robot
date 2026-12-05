@@ -54,6 +54,11 @@ const MAX_AUTO = 10; // correcciones solas por pasada
 const MIN_ENTRE_CORRIDAS = 3 * MIN;
 const UMBRAL_PISTOLA = 2; // cortes + fallas en el turno para marcar una pistola "con problema"
 const MAX_PISTOLAS = 4;
+export const MIN_MIN_SEGURO = 15; // una sesión del cargador más corta que esto no basta para corregir sola (04-12: 3 de 6 cambios malos)
+export const MIN_KWH_SEGURO = 15; // … ni una que entregue menos kWh que esto
+const DIF_KWH_SGDC = 0.2; // kWh del SGDC vs cargador: más de 20 % de diferencia = el SGDC la ve distinta
+const SIGUE_MIN = 90; // otra sesión que parte a menos de esto del fin de la carga, en su % final (±SIGUE_PCT), la continúa
+const SIGUE_PCT = 5;
 const REVISAR_CADA_MIN = 30; // aunque los cargadores no cambien, se mira de nuevo (los bomberos editan el semáforo)
 
 // Dónde se edita un bus en la app (detalle del bus → botón Editar). Solo se menciona cuando el hallazgo no trae `propone`.
@@ -70,6 +75,25 @@ const minutoDe = (t) => Math.floor((t ?? 0) / MIN);
 const pc = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(Math.round(v * 10) / 10) : '—'); // solo números: nada de texto libre hacia la IA
 
 // ------------------------------------------------------------------ núcleo puro
+
+/// Reglas que bajan una corrección de 'seguro' a 'dudoso' (decisión del usuario 04-12). Devuelve el motivo corto o null.
+///  a) carga corta: < MIN_MIN_SEGURO min o < MIN_KWH_SEGURO kWh.
+///  b) `otras`: otras sesiones del cargador que continúan esta (hay que mirar el conjunto, no un trozo).
+///  c) `kwhSgdc`: kWh del SGDC que difieren > 20 % de los del cargador.
+///  d) `bajaDeMeta`: la corrección baja un % que estaba en meta a bajo la meta; solo vale si el SGDC lo confirma (`sgdcConfirma`).
+export function motivoNoSeguro(c, { otras = [], kwhSgdc = null, bajaDeMeta = false, sgdcConfirma = false } = {}) {
+  const dur = c.fin != null && c.ini != null ? (c.fin - c.ini) / MIN : null;
+  const kwh = typeof c.kwh === 'number' ? c.kwh : null;
+  if ((dur != null && dur < MIN_MIN_SEGURO) || (kwh != null && kwh < MIN_KWH_SEGURO)) {
+    return `carga corta (${dur != null ? `${Math.round(dur)} min` : '—'}, ${kwh != null ? `${pc(kwh)} kWh` : '—'})`;
+  }
+  if (otras.length) return 'sigue otra sesión del cargador (carga partida)';
+  if (kwhSgdc != null && kwh != null && kwh > 0 && Math.abs(kwhSgdc - kwh) / kwh > DIF_KWH_SGDC) {
+    return `el SGDC marca ${pc(kwhSgdc)} kWh y el cargador ${pc(kwh)}`;
+  }
+  if (bajaDeMeta && !sgdcConfirma) return 'bajaría un % que estaba en meta y el SGDC no lo confirma';
+  return null;
+}
 
 /// Hallazgos "crudos" (todos abiertos) de lo anotado frente a las demás fuentes.
 export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcAlDia = false, taller = null, gps = null }) {
@@ -138,6 +162,15 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
     return cand.length === 1 ? cand[0] : null;
   };
 
+  /// Otras sesiones del cargador que continúan esta carga (parten poco después, en su % final, sin dueño o del mismo bus).
+  const otrasDe = (ppu, c) => res.cargas.filter((s) => s !== c && s.ini != null && c.fin != null && c.sf != null && s.si != null &&
+    s.ini >= c.fin - 5 * MIN && s.ini - c.fin <= SIGUE_MIN * MIN && Math.abs(s.si - c.sf) <= SIGUE_PCT && (!s.dueno || s.dueno.ppu === ppu));
+  /// kWh que el SGDC le anota a esta carga (suma de sus tramos), o null si no los trae.
+  const kwhSgdcDe = (gs) => {
+    const k = gs.map((g) => g.kwh).filter((v) => typeof v === 'number');
+    return k.length ? k.reduce((a, v) => a + v, 0) : null;
+  };
+
   const multicarga = (ppu, c) => res.cargas.some((s) => s !== c && s.dueno?.ppu === ppu);
 
   for (const b of buses) {
@@ -155,12 +188,15 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
         if (porSgdc) pr.push(...sgdcDe(ppu, o).map(pSgdc));
         pr.push(pDigicar(ppu, ms(b.cargaInicio) ?? o.ini));
         if (pat) pr.push(pPatio(pat));
-        const nivel = porSgdc ? 'seguro' : tres({ ...b, coordenada: o.pistola, cargaInicio: b.cargaInicio }, ppu, o).ok && pat ? 'seguro' : 'propuesta';
+        let nivel = porSgdc ? 'seguro' : tres({ ...b, coordenada: o.pistola, cargaInicio: b.cargaInicio }, ppu, o).ok && pat ? 'seguro' : 'propuesta';
+        const gso = sgdcDe(ppu, o);
+        const noSeg = nivel === 'seguro' ? motivoNoSeguro(o, { kwhSgdc: kwhSgdcDe(gso) }) : null;
+        if (noSeg) nivel = 'dudoso';
         agregar({
           id: `PISTOLA_${ppu}_${minutoDe(o.ini)}`, tipo: 'PISTOLA', nivel, ppu, pistola: o.pistola, iniMs: o.ini,
           propone: { coordenada: o.pistola }, pruebas: pr,
           texto: `${ppu} quedó anotado en ${b.coordenada}, pero ${porSgdc ? 'el SGDC y el cargador lo muestran' : 'el cargador muestra una carga con su % inicial'} en ${o.pistola} ` +
-            `(${hm(o.ini)}, ${pc(o.si)}→${pc(o.sf)} %). Quedó mal anotada la pistola.`,
+            `(${hm(o.ini)}, ${pc(o.si)}→${pc(o.sf)} %). Quedó mal anotada la pistola.${noSeg ? ` No se corrige sola: ${noSeg}.` : ''}`,
         });
         continue;
       }
@@ -205,11 +241,19 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
     const pat = patioDe(ppu, c.pistola, c.ini);
     if (pat) base.push(pPatio(pat));
     base.push(pDigicar(ppu, ms(b.cargaInicio) ?? c.ini));
-    const nivelDe = () => {
-      if (coinciden) return 'seguro';
-      if (!sgdcPropio || !sgdcAlDia) return tres(b, ppu, c).ok ? 'seguro' : 'propuesta';
-      return 'dudoso'; // el SGDC la tiene y no coincide con el cargador
+    // Nivel base y, si sale 'seguro', las reglas de carga corta / partida / SGDC en contra / bajar un % en meta (motivoNoSeguro).
+    let noSeguro = null;
+    const nivelDe = (bajaDeMeta = false) => {
+      noSeguro = null;
+      let n;
+      if (coinciden) n = 'seguro';
+      else if (!sgdcPropio || !sgdcAlDia) n = tres(b, ppu, c).ok ? 'seguro' : 'propuesta';
+      else return 'dudoso'; // el SGDC la tiene y no coincide con el cargador
+      if (n !== 'seguro') return n;
+      noSeguro = motivoNoSeguro(c, { otras: otrasDe(ppu, c), kwhSgdc: kwhSgdcDe(gs), bajaDeMeta, sgdcConfirma: coinciden });
+      return noSeguro ? 'dudoso' : 'seguro';
     };
+    const nota = () => (noSeguro ? ` No se corrige sola: ${noSeguro}.` : '');
     const fuentes = coinciden ? 'el SGDC y el cargador' : 'el cargador';
 
     if (r.inicioSinDato) {
@@ -240,23 +284,24 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
       agregar({
         id: `PCT_INICIAL_${ppu}_${minutoDe(c.ini)}`, tipo: 'PCT_INICIAL', nivel: nivelDe(), ppu, pistola: c.pistola, iniMs: c.ini,
         propone: { pctInicial: realIni }, pruebas: base,
-        texto: `${ppu} quedó con el % inicial mal anotado: dice ${b.pctInicial} % y ${fuentes} ${coinciden ? 'marcan' : 'marca'} ${realIni} % (${hm(c.ini)}).`,
+        texto: `${ppu} quedó con el % inicial mal anotado: dice ${b.pctInicial} % y ${fuentes} ${coinciden ? 'marcan' : 'marca'} ${realIni} % (${hm(c.ini)}).${nota()}`,
       });
     }
     const realFin = c.sf == null || finalDudoso(c) ? null : (coinciden ? gFin : c.sf);
     if (b.pctFinal != null && realFin != null) {
       const { meta } = metaYMargen(chile(new Date(c.ini)).hm);
+      const baja = b.pctFinal >= meta - TOL_META && realFin < meta - TOL_META; // bajaría un % que llegó a meta
       if (b.pctFinal === meta && !calzaFinal(b.pctFinal, realFin, TOL_META)) {
         agregar({
-          id: `PCT_META_${ppu}_${minutoDe(c.ini)}`, tipo: 'PCT_META', nivel: nivelDe(), ppu, pistola: c.pistola, iniMs: c.ini,
+          id: `PCT_META_${ppu}_${minutoDe(c.ini)}`, tipo: 'PCT_META', nivel: nivelDe(baja), ppu, pistola: c.pistola, iniMs: c.ini,
           propone: { pctFinal: realFin }, pruebas: base,
-          texto: `${ppu} quedó con la meta (${meta} %) anotada como % final, pero ${fuentes} dice que la carga terminó en ${realFin} % (${hm(c.fin)}).`,
+          texto: `${ppu} quedó con la meta (${meta} %) anotada como % final, pero ${fuentes} dice que la carga terminó en ${realFin} % (${hm(c.fin)}).${nota()}`,
         });
       } else if (!calzaFinal(b.pctFinal, realFin, TOL)) {
         agregar({
-          id: `PCT_FINAL_${ppu}_${minutoDe(c.ini)}`, tipo: 'PCT_FINAL', nivel: nivelDe(), ppu, pistola: c.pistola, iniMs: c.ini,
+          id: `PCT_FINAL_${ppu}_${minutoDe(c.ini)}`, tipo: 'PCT_FINAL', nivel: nivelDe(baja), ppu, pistola: c.pistola, iniMs: c.ini,
           propone: { pctFinal: realFin }, pruebas: base,
-          texto: `${ppu} quedó con el % final mal anotado: dice ${b.pctFinal} % y ${fuentes} ${coinciden ? 'marcan' : 'marca'} ${realFin} % (${hm(c.fin)}).`,
+          texto: `${ppu} quedó con el % final mal anotado: dice ${b.pctFinal} % y ${fuentes} ${coinciden ? 'marcan' : 'marca'} ${realFin} % (${hm(c.fin)}).${nota()}`,
         });
       }
     }
@@ -543,9 +588,9 @@ async function explicarNuevos(db, hallazgos, resumen, cfg, ahora) {
 
 // ------------------------------------------------------------------ escritura
 
-const memo = { iaT: 0, turno: null, todo: null, firma: null, ult: 0, gate: null, gateT: 0, cierre: null, cierreT: 0, informes: new Set(), semanas: new Set() };
+const memo = { iaT: 0, turno: null, todo: null, firma: null, ult: 0, gate: null, gateT: 0, cierre: null, cierreT: 0, informes: new Set(), semanas: new Set(), practica: new Set(), acum: [] };
 /// Solo para las pruebas.
-export const _reiniciar = () => { Object.assign(memo, { iaT: 0, turno: null, todo: null, firma: null, ult: 0, gate: null, gateT: 0, cierre: null, cierreT: 0, informes: new Set(), semanas: new Set() }); };
+export const _reiniciar = () => { Object.assign(memo, { iaT: 0, turno: null, todo: null, firma: null, ult: 0, gate: null, gateT: 0, cierre: null, cierreT: 0, informes: new Set(), semanas: new Set(), practica: new Set(), acum: [] }); };
 
 const conGuiones = (dia) => `${dia.slice(0, 4)}-${dia.slice(4, 6)}-${dia.slice(6, 8)}`;
 const firmaCargas = (cargas) => cargas.map((c) => `${c.tr}${c.enCurso ? '*' : ''}`).sort().join(',');
@@ -565,6 +610,46 @@ const enVentana = (c, desde, hasta) => {
   return c.pistola && i != null && i >= desde && i < hasta && /camilo/i.test(String(c.terminal ?? 'Camilo'));
 };
 
+/// Filtros de la autocorrección (los usa autocorregir y el modo práctica): devuelve { d, b, cambios } o null.
+function cambiosDe(h, docsBus, { cierreMs, sgdcCubre, cfgSgdc }) {
+  if (h.estado !== 'abierto' || h.nivel !== 'seguro' || !h.propone || !['PCT_INICIAL', 'PCT_FINAL', 'PCT_META', 'PISTOLA'].includes(h.tipo)) return null;
+  if (cierreMs != null && h.iniMs != null && h.iniMs <= cierreMs) return null; // una carga pertenece al turno que la cerró
+  // Si el SGDC la cubre y la corrección automática del SGDC está encendida, la hace ese robot.
+  if (cfgSgdc.activo && sgdcCubre) return null;
+  const d = docsBus.find((x) => norma(x.data().ppu ?? x.id) === h.ppu);
+  if (!d) return null;
+  const b = d.data();
+  const cambios = {};
+  for (const [k, v] of Object.entries(h.propone)) if ((b[k] ?? null) !== v) cambios[k] = { antes: b[k] ?? null, despues: v };
+  return Object.keys(cambios).length ? { d, b, cambios } : null;
+}
+
+/// Modo práctica (autocorrección apagada): lo que autocorregir habría hecho, mismos filtros y tope, sin escribir.
+/// Devuelve [{ ppu, tipo, antes, despues, en }].
+export function planPractica(hallazgos, docsBus, { cierreMs = null, sgdcCubre = false, cfgSgdc = {}, max = MAX_AUTO, ahora = null }) {
+  const sal = [];
+  for (const h of Object.values(hallazgos)) {
+    if (sal.length >= max) break;
+    const x = cambiosDe(h, docsBus, { cierreMs, sgdcCubre, cfgSgdc });
+    if (!x) continue;
+    // Una entrada por campo cambiado (hoy cada hallazgo propone uno solo).
+    for (const c of Object.values(x.cambios)) sal.push({ ppu: h.ppu, tipo: h.tipo, antes: c.antes, despues: c.despues, en: ahora });
+  }
+  return sal;
+}
+
+const MAX_PRACTICA = 30;
+/// Junta la práctica nueva con la acumulada por `tipo|ppu|despues` (conserva el `en` de la primera vez); tope: las más nuevas.
+/// Una lista nueva vacía no borra lo acumulado.
+export function acumularPractica(acum = [], nuevas = []) {
+  const m = new Map();
+  for (const x of [...acum, ...nuevas]) {
+    const k = `${x.tipo}|${x.ppu}|${x.despues}`;
+    m.set(k, m.has(k) ? { ...x, en: m.get(k).en } : x);
+  }
+  return [...m.values()].sort((a, b) => (a.en ?? 0) - (b.en ?? 0)).slice(-MAX_PRACTICA);
+}
+
 /// Hallazgos que Cuadra corrige solo: nivel 'seguro', con cambios y solo % y pistola. Devuelve cuántos corrigió.
 async function autocorregir(db, hallazgos, docsBus, { cierreMs, sgdcCubre, max = MAX_AUTO, ahora }) {
   const cfgSgdc = (await db.doc('config/autoSgdc').get()).data() ?? {};
@@ -572,16 +657,9 @@ async function autocorregir(db, hallazgos, docsBus, { cierreMs, sgdcCubre, max =
   let n = 0;
   for (const h of Object.values(hallazgos)) {
     if (n >= max) break;
-    if (h.estado !== 'abierto' || h.nivel !== 'seguro' || !h.propone || !['PCT_INICIAL', 'PCT_FINAL', 'PCT_META', 'PISTOLA'].includes(h.tipo)) continue;
-    if (cierreMs != null && h.iniMs != null && h.iniMs <= cierreMs) continue; // una carga pertenece al turno que la cerró
-    // Si el SGDC la cubre y la corrección automática del SGDC está encendida, la hace ese robot.
-    if (cfgSgdc.activo && sgdcCubre) continue;
-    const d = docsBus.find((x) => norma(x.data().ppu ?? x.id) === h.ppu);
-    if (!d) continue;
-    const b = d.data();
-    const cambios = {};
-    for (const [k, v] of Object.entries(h.propone)) if ((b[k] ?? null) !== v) cambios[k] = { antes: b[k] ?? null, despues: v };
-    if (!Object.keys(cambios).length) continue;
+    const x = cambiosDe(h, docsBus, { cierreMs, sgdcCubre, cfgSgdc });
+    if (!x) continue;
+    const { d, b, cambios } = x;
     const campos = Object.fromEntries(Object.entries(cambios).map(([k, v]) => [k, v.despues]));
     const detalle = Object.entries(cambios).map(([k, v]) => `${k}: ${pc(v.antes)} → ${pc(v.despues)}`).join(' · ');
     const batch = db.batch();
@@ -662,8 +740,10 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
   const acciones = (await db.doc(`cuadra/${turno}/detalle/acciones`).get()).data() ?? {};
   if (memo.turno !== turno) {
     memo.turno = turno;
+    memo.practica.clear();
     memo.todo = (await db.doc(`cuadra/${turno}/detalle/todo`).get()).data() ?? null;
     memo.firma = memo.todo?.firma ?? null;
+    memo.acum = Array.isArray(memo.todo?.practica) ? memo.todo.practica : []; // lo acumulado antes (sin lectura extra: va en detalle/todo)
   }
   // Reporte de taller (1 lectura por revisión): si no se puede leer o está atrasado/vacío, se salta el hallazgo TALLER.
   let taller = null;
@@ -690,11 +770,25 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
   }
   const { hallazgos, resumen, pistolas } = revision;
   let auto = 0;
+  let practica = [];
+  const hayQue = Object.values(hallazgos).some((h) => h.estado === 'abierto' && h.nivel === 'seguro' && h.propone);
   if (cfg.auto === true && !probar) {
-    const hayQue = Object.values(hallazgos).some((h) => h.estado === 'abierto' && h.nivel === 'seguro' && h.propone);
     if (hayQue) {
       auto = await autocorregir(db, hallazgos, docsBus, { cierreMs, sgdcCubre: sgdcAlDia, ahora: now });
       if (auto) Object.assign(resumen, resumir(hallazgos, { turno, sgdcAlDia }));
+    }
+  } else if (hayQue) {
+    // Modo práctica (autocorrección apagada): se calcula lo que habría corregido, sin escribir en los buses.
+    const cfgSgdc = (await db.doc('config/autoSgdc').get()).data() ?? {};
+    practica = planPractica(hallazgos, docsBus, { cierreMs, sgdcCubre: sgdcAlDia, cfgSgdc, ahora: now });
+    memo.acum = acumularPractica(memo.acum, practica);
+    for (const x of practica) {
+      const clave = `${turno}|${x.tipo}|${x.ppu}|${x.despues}`;
+      if (memo.practica.has(clave)) continue; // una línea por cambio, no una por pasada
+      memo.practica.add(clave);
+      const h = Object.values(hallazgos).find((y) => y.ppu === x.ppu && y.tipo === x.tipo && y.estado === 'abierto');
+      const por = h?.pruebas?.some((p) => p.fuente === 'sgdc') ? 'SGDC y cargador' : 'cargador, patio y digiCAR';
+      console.log(`Cuadra práctica ${turno}: habría corregido ${x.ppu} ${x.tipo} ${x.antes ?? '—'}→${x.despues ?? '—'} (${por})`);
     }
   }
   conservarIA(hallazgos, memo.todo?.hallazgos ?? {});
@@ -713,17 +807,17 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
   console.log(`Cuadra ${turno}: ${resumen.linea} · ${resumen.porRevisar} por revisar, ${resumen.corregidas} corregidas, ` +
     `${resumen.descartadas} descartadas${cfg.auto === true ? '' : ' (autocorrección apagada)'}${sgdcAlDia ? '' : ' (SGDC no al día)'}.`);
   if (firma === memo.firma && !iaNueva) {
-    memo.todo = { ...memo.todo, hallazgos, firma, resumenIA, pistolas };
+    memo.todo = { ...memo.todo, hallazgos, firma, resumenIA, pistolas, practica: memo.acum };
     return { resumen, escribio: false, auto };
   }
   if (!probar) {
     const { FieldValue } = await import('firebase-admin/firestore');
     const batch = db.batch();
-    batch.set(db.doc(`cuadra/${turno}`), { ...resumen, act: FieldValue.serverTimestamp() });
-    batch.set(db.doc(`cuadra/${turno}/detalle/todo`), { hallazgos, pistolas, firma, ...(resumenIA ? { resumenIA } : {}), act: FieldValue.serverTimestamp() });
+    batch.set(db.doc(`cuadra/${turno}`), { ...resumen, ...(memo.acum.length ? { practica: memo.acum } : {}), act: FieldValue.serverTimestamp() });
+    batch.set(db.doc(`cuadra/${turno}/detalle/todo`), { hallazgos, pistolas, firma, ...(memo.acum.length ? { practica: memo.acum } : {}), ...(resumenIA ? { resumenIA } : {}), act: FieldValue.serverTimestamp() });
     await batch.commit();
   }
-  memo.todo = { hallazgos, firma, resumenIA, pistolas };
+  memo.todo = { hallazgos, firma, resumenIA, pistolas, practica: memo.acum };
   memo.firma = firma;
   return { resumen, escribio: !probar, auto };
 }
@@ -788,7 +882,7 @@ async function informeDelAnterior(db, { ahora, sgdc, probar, cargasDhemax = carg
   if (!probar) {
     const { FieldValue } = await import('firebase-admin/firestore');
     const batch = db.batch();
-    batch.set(db.doc(`cuadra/${key}`), { ...resumen, cerrado: true, act: FieldValue.serverTimestamp() });
+    batch.set(db.doc(`cuadra/${key}`), { ...resumen, ...(resDoc.practica ? { practica: resDoc.practica } : {}), cerrado: true, act: FieldValue.serverTimestamp() });
     batch.set(db.doc(`cuadra/${key}/detalle/todo`), { hallazgos, pistolas, informe, firma: firmaDe(resumen, hallazgos, pistolas), ...(todo.resumenIA ? { resumenIA: todo.resumenIA } : {}), act: FieldValue.serverTimestamp() });
     await batch.commit();
   }
