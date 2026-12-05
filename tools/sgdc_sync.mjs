@@ -16,7 +16,7 @@ import { PEDIDOS, escucharPedidos } from './pedidos.mjs';
 import { iniciarSemaforoVivo, lineaSemaforoVivo } from './semaforo_vivo.mjs';
 import { leerFlota } from './flota_ppus.mjs';
 import { corridaActiva, lanzarWorkflow } from './github_respaldo.mjs';
-import { SeguimientoCorte, aplicarCorteCompartido, finVentanaAnterior, leerCorteAbierto } from './patio_cortes.mjs';
+import { SeguimientoCorte, aplicarCorteCompartido, leerCorteAbierto } from './patio_cortes.mjs';
 import { sondear } from './patio_sonda.mjs';
 
 const TERMINAL = 'Camilo Henriquez';
@@ -657,7 +657,7 @@ async function revisarRobotsEnVivo() {
 }
 
 // ------------------------------------------------------------ Sonda del patio (señal propia de "posible corte")
-// Cada 4 min, dentro del horario en vivo, un GET sin credenciales a Marquesinas: si no responde 10 min seguidos se abre un
+// Cada 4 min, a cualquier hora (24/7 desde el 04-12), un GET sin credenciales a Marquesinas: si no responde 10 min seguidos se abre un
 // corte con fuente 'sonda' en patioCortes/AAAA-MM (privado/patioSonda guarda el abierto para que otro vigilante lo herede).
 // Costo: 0 lecturas por sonda; 1 lectura al arrancar el vigilante; escrituras solo al abrir/cerrar (2+2). Nunca lanza.
 let sondaSeg = null; // SeguimientoCorte de la sonda (null = no creado o sin Firestore)
@@ -676,17 +676,12 @@ async function iniciarSonda() {
 
 const aplicarCorteSonda = (a) => aplicarCorteCompartido({ db, FS: sondaFS, fuente: 'sonda', etiqueta: 'Sonda patio' }, a);
 
-/// Una sonda: dentro del horario sondea y alimenta el seguimiento; al salir del horario cierra el corte abierto.
+/// Una sonda (24/7, sin horario): sondea y alimenta el seguimiento; el corte se cierra con la primera respuesta buena.
 async function sondaPatio(ahora = new Date()) {
   try {
     if (!db) return '';
     if (!sondaSeg) await iniciarSonda();
     if (!sondaSeg) return '';
-    if (!enHorarioEnVivo(ahora)) {
-      // Cierra en el fin real de la ventana (la sonda puede llegar hasta 4 min tarde).
-      await aplicarCorteSonda(sondaSeg.terminar(finVentanaAnterior(ahora.getTime()) ?? ahora.getTime(), true));
-      return '';
-    }
     const r = await sondear();
     await aplicarCorteSonda(r.estado === 'ok' ? sondaSeg.buena(ahora.getTime()) : sondaSeg.mala(ahora.getTime(), 'red'));
     await aplicarCorteSonda(sondaSeg.dejarSiToca()); // con el corte abierto guarda ultimaMala cada ~20 min (1 escritura)

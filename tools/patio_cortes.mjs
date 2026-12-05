@@ -137,18 +137,6 @@ export class SeguimientoCorte {
 // hereda la siguiente corrida): el robot del patio ('robot', privado/patioCorte) y la sonda del vigilante ('sonda',
 // privado/patioSonda). `set` con merge sobre `cortes.<id>`: dos escritores no se pisan el mapa. Cada corte guarda `fuente`.
 // Costo: 1 lectura del privado al arrancar; 2 escrituras al abrir y 2 al cerrar. Nunca lanzan.
-/// Fin (ms) de la ventana de lectura que acaba de terminar, para un instante fuera de ella: 07:45 (07:45–08:15) o 18:15
-/// (18:15–21:45) de ese día en Chile. Dentro de la ventana devuelve null.
-export function finVentanaAnterior(ms) {
-  const { hm } = partesChile(ms);
-  const min = Math.floor(hm / 100) * 60 + (hm % 100);
-  let fin;
-  if (hm >= 745 && hm < 815) fin = 7 * 60 + 45;
-  else if (hm >= 1815 && hm < 2145) fin = 18 * 60 + 15;
-  else return null;
-  return ms - (ms % 60000) - (min - fin) * 60000;
-}
-
 export const PRIVADO_POR_FUENTE = { robot: 'privado/patioCorte', sonda: 'privado/patioSonda' };
 
 const aMsFs = (v) => (v?.toMillis ? v.toMillis() : v instanceof Date ? v.getTime() : typeof v === 'number' ? v : null);

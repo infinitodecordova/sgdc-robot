@@ -1,5 +1,5 @@
 // Sonda liviana a Marquesinas: señal propia de "posible corte", independiente del robot del patio (que el robot no corra
-// no prueba que el servicio esté caído). La corre el vigilante SGDC cada 4 min dentro del horario en vivo.
+// no prueba que el servicio esté caído). La corre el vigilante SGDC cada 4 min, a cualquier hora (24/7 desde el 04-12).
 // GET a la raíz del servidor, sin credenciales ni cookies, sin seguir redirecciones y sin reintentos (la cadencia ya lo
 // cubre). Cualquier respuesta HTTP < 500 (también 3xx/4xx) = el servidor está vivo. El log es público: nunca la URL.
 //
