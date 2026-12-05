@@ -193,6 +193,8 @@ export function evaluarOdometro({ odometro, soc, lat, lng, enTerminal, enRuta, a
   }
   const odoFecha = ms(a.odoFecha) ?? ahoraMs;
   const odoSoc = a.odoSoc ?? soc ?? null;
+  // En el terminal el bus está estacionado (carga hasta ~04:00): no cuenta como odómetro pegado (04-12).
+  if (enTerminal === true) return { odoFecha, odoSoc, odoAndaDesde: null, odoRef: ref, pegado: false };
   let odoAndaDesde = andaPrev;
   if (odoAndaDesde == null) {
     const movio = lat != null && lng != null && a.lat != null && a.lng != null
