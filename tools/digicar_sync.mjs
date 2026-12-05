@@ -558,8 +558,7 @@ export async function sincronizarDigicar({ db, dbToken = null, probar = false, f
 }
 
 // ---------------------------------------------------------------- En vivo (loop)
-// Lee digiCAR cada 60 s (cada bus manda dato nuevo ~1 vez por minuto) durante ~55 min o hasta que
-// termine la ventana de turno, y decide cuándo escribir digicar/flota (cada escritura = 1 lectura
+// Lee digiCAR cada 60 s (cada bus manda dato nuevo ~1 vez por minuto) durante ~55 min (todo el día, sin ventana), y decide cuándo escribir digicar/flota (cada escritura = 1 lectura
 // por celular con la app abierta):
 //   - al tiro (máx. 1 por minuto) si un bus entra/sale del terminal, llega/sale de un lugar fijo
 //     o cambia de recorrido/sentido;
@@ -574,27 +573,9 @@ const DC_CONFIG_MS = 5 * 60 * 1000;
 const DC_MAX_FALLOS_LOGIN = 3;
 const DC_MAX_FALLOS_LECTURA = 10;
 
-function hmChile(d = new Date()) {
-  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/Santiago', hourCycle: 'h23', hour: '2-digit', minute: '2-digit',
-  }).formatToParts(d).map((x) => [x.type, x.value]));
-  return Number(p.hour) * 100 + Number(p.minute);
-}
-
-/// Horario de turno (igual que el workflow): 08:15–18:15 y 21:45–07:45, hora de Chile.
-export function enHorario(d = new Date()) {
-  const hm = hmChile(d);
-  return (hm >= 815 && hm < 1815) || hm >= 2145 || hm < 745;
-}
-
-/// Minutos que faltan para que termine la ventana de turno actual (0 si está fuera).
-function minutosHastaFinVentana(d = new Date()) {
-  const hm = hmChile(d);
-  const min = Math.floor(hm / 100) * 60 + (hm % 100);
-  if (hm >= 815 && hm < 1815) return 18 * 60 + 15 - min;
-  if (hm >= 2145) return 24 * 60 - min + 7 * 60 + 45;
-  if (hm < 745) return 7 * 60 + 45 - min;
-  return 0;
+/// digiCAR corre 24/7 (decisión del usuario, 04-12): siempre está "en horario". Solo el patio sigue con su ventana de turno.
+export function enHorario() {
+  return true;
 }
 
 const horaChile = (d = new Date()) => d.toLocaleTimeString('es-CL', { timeZone: 'America/Santiago', hour12: false });
@@ -644,7 +625,6 @@ export async function correrDigicarEnVivo({
   };
   const inicio = Date.now();
   let finMs = inicio + minutos * T.min;
-  if (respetarHorario) finMs = Math.min(finMs, inicio + minutosHastaFinVentana() * T.min);
 
   const { FieldValue, Timestamp } = await import('firebase-admin/firestore');
   // Si rechazaron el login 3 veces seguidas, hay 1 h de pausa: espera dentro de la corrida y no intenta.

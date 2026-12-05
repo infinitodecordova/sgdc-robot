@@ -638,7 +638,7 @@ function enHorarioPlanillon(d = new Date()) {
 
 const ROBOTS_EN_VIVO = [
   ['marquesinas.yml', enHorarioEnVivo],
-  ['digicar.yml', enHorarioEnVivo],
+  ['digicar.yml', () => true], // 24/7 desde el 04-12 (solo el patio sigue en su horario)
   ['planillon.yml', enHorarioPlanillon],
   ['dhemax.yml', () => true], // todo el día (las cargas son de día y de noche)
 ];

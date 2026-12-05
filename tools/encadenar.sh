@@ -3,7 +3,7 @@
 # (el 25-11 respondió 500/502 de 12:52 a 13:13 y se cortaron SGDC, Dhemax y Planillón).
 #
 # Uso: bash tools/encadenar.sh WORKFLOW HORARIO [ANTES]
-#   HORARIO: siempre | turno (08:15–18:15, 21:45–07:45) | planillon (05:00–00:25; el robot lee hasta 00:30)
+#   HORARIO: siempre (SGDC, Dhemax y digiCAR desde el 04-12) | turno (08:15–18:15, 21:45–07:45) | planillon (05:00–00:25; el robot lee hasta 00:30)
 #   ANTES=1 (solo turno): lanzado con "Iniciar turno"; fuera de la ventana encadena con -f turno=true.
 #   sgdc.yml siempre encadena con -f vigilar=true.
 #

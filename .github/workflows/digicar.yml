@@ -1,11 +1,9 @@
-# digiCAR en vivo: SoC y posición de los buses en Firestore, casi en tiempo real.
-# En horario de turno (08:15–18:15 y 21:45–07:45, hora de Chile) cada corrida lee digiCAR cada 60 s
-# durante ~55 min (cada bus manda dato nuevo ~1 vez por minuto) y encadena la siguiente.
-# Fuera de turno, si se pide a mano ("Actualizar SOC"), hace una sola pasada como antes; si lo lanza
-# el botón "Iniciar turno" (turno=true), lee en vivo desde ya y encadena hasta la ventana.
-# Respaldo: el vigilante del SGDC (sgdc.yml) lo lanza si en horario no está corriendo.
+# digiCAR en vivo, 24/7 (decisión del usuario, 04-12): SoC y posición de los buses en Firestore, casi en tiempo real.
+# Cada corrida lee digiCAR cada 60 s durante ~55 min (cada bus manda dato nuevo ~1 vez por minuto) y encadena la siguiente.
+# Los botones "Actualizar SOC" e "Iniciar turno" lanzan una corrida igual (el pedido más nuevo queda en cola).
+# Respaldo: el vigilante del SGDC (sgdc.yml) lo lanza a cualquier hora si no está corriendo.
 # Secretos: FIREBASE_SERVICE_ACCOUNT, DIGICAR_USUARIO y DIGICAR_CLAVE.
-# El estado en vivo de las pistolas (marquesinas) corre aparte: marquesinas.yml.
+# El estado en vivo de las pistolas (marquesinas) corre aparte, con su horario de turno: marquesinas.yml.
 name: Sincronizar digiCAR
 
 on:
@@ -35,57 +33,28 @@ jobs:
     # 330: el paso principal tiene su tope de 60 min; el resto es para los reintentos al encadenar.
     timeout-minutes: 330
     steps:
-      - name: ¿Hay turno ahora? (hora de Chile)
-        id: horario
-        env:
-          TURNO: ${{ inputs.turno }}
-        run: |
-          hm=$((10#$(TZ=America/Santiago date +%H%M)))
-          if { [ $hm -ge 815 ] && [ $hm -lt 1815 ]; } || [ $hm -ge 2145 ] || [ $hm -lt 745 ]; then
-            echo "si=1" >> "$GITHUB_OUTPUT"
-            echo "En turno ($hm): digiCAR en vivo."
-          elif [ "$TURNO" = "true" ]; then
-            echo "si=1" >> "$GITHUB_OUTPUT"
-            echo "antes=1" >> "$GITHUB_OUTPUT"
-            echo "Turno iniciado antes del horario ($hm): digiCAR en vivo desde ya."
-          else
-            echo "Fuera de turno ($hm): solo si se pidió a mano, una pasada."
-          fi
       - uses: actions/checkout@v5
-        if: steps.horario.outputs.si == '1' || github.event_name == 'workflow_dispatch'
       - uses: actions/setup-node@v5
-        if: steps.horario.outputs.si == '1' || github.event_name == 'workflow_dispatch'
         with:
           node-version: 22
       - name: Instalar
         id: instalar
-        if: steps.horario.outputs.si == '1' || github.event_name == 'workflow_dispatch'
         working-directory: tools
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: digiCAR en vivo (cada 60 s, ~55 min)
-        if: steps.horario.outputs.si == '1'
         working-directory: tools
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           DIGICAR_USUARIO: ${{ secrets.DIGICAR_USUARIO }}
           DIGICAR_CLAVE: ${{ secrets.DIGICAR_CLAVE }}
         timeout-minutes: 60
-        run: node digicar_sync.mjs --loop --cada 60 ${{ steps.horario.outputs.antes == '1' && '--siempre' || '' }}
-      - name: Traer SoC una vez (fuera de turno, pedido a mano)
-        if: steps.horario.outputs.si != '1' && github.event_name == 'workflow_dispatch'
-        working-directory: tools
-        env:
-          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-          DIGICAR_USUARIO: ${{ secrets.DIGICAR_USUARIO }}
-          DIGICAR_CLAVE: ${{ secrets.DIGICAR_CLAVE }}
-        timeout-minutes: 60
-        run: node sgdc_sync.mjs --solo-digicar
-      # El cron de GitHub se atrasa o se salta pasadas: si sigue el turno, la corrida deja pedida
+        run: node digicar_sync.mjs --loop --cada 60
+      # El cron de GitHub se atrasa o se salta pasadas: la corrida deja pedida
       # la siguiente (queda en cola por la concurrencia). Encadena aunque el paso anterior falle (una falla puntual no corta la cadena).
-      - name: Encadenar la siguiente corrida si sigue el turno
-        if: ${{ !cancelled() && steps.instalar.outcome == 'success' && steps.horario.outputs.si == '1' }}
+      - name: Encadenar la siguiente corrida (24/7)
+        if: ${{ !cancelled() && steps.instalar.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
         # Si GitHub falla, reintenta a los 5, 10 y 15 min y luego cada 30 (ver tools/encadenar.sh).
         timeout-minutes: 270
-        run: bash tools/encadenar.sh digicar.yml turno "${{ steps.horario.outputs.antes }}"
+        run: bash tools/encadenar.sh digicar.yml siempre
