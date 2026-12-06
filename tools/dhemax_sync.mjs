@@ -37,6 +37,7 @@
 //   node dhemax_sync.mjs --probar                                   una pasada
 //   node dhemax_sync.mjs --probar --loop --cada 60 --minutos 5
 
+import { sinConexionDe, planSinConexion, firmaSinConexion } from './dhemax_sin_conexion.mjs';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
@@ -99,6 +100,31 @@ function preguntar(texto, oculto = false) {
     if (oculto) rl._writeToOutput = (s) => { if (s.includes(texto)) rl.output.write(texto); };
     rl.question(texto, (r) => { rl.close(); if (oculto) process.stdout.write('\n'); ok(r.trim()); });
   });
+}
+
+const SIN_CONEXION_CADA_MS = 5 * 60000; // un get de marquesinas/estado cada 5 min (≈ 290 lecturas/día)
+
+/// Aviso en ERRORES: el patio muestra un bus y el cargador no registró nada (uno por pistola y día; create no pisa
+/// uno ya existente). Sin patentes en el log.
+async function avisarSinConexion(db, pistola, info) {
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const ref = db.collection('errores').doc(`sin_conexion_${pistola}_${info.dia}`);
+  await ref.create({
+    origen: 'robot Dhemax', donde: 'GitHub Actions · sgdc-robot',
+    mensaje: `${pistola}: el patio muestra ${info.bus} desde las ${hm(info.desde)} y el cargador no registró nada. ` +
+      'Revisa en el cargador antes de anotar el % final (el del patio puede ser de la carga anterior).',
+    stack: '', plataforma: 'GitHub', ultima: FieldValue.serverTimestamp(), ultimoUsuario: 'robot',
+    usuarios: ['robot'], veces: 1, resuelto: false,
+  }).catch(async () => {
+    // Ya existe (mismo día): si estaba resuelto y la pistola vuelve a fallar, se reabre.
+    if ((await ref.get()).data()?.resuelto === true) {
+      await ref.update({ resuelto: false, veces: FieldValue.increment(1), ultima: FieldValue.serverTimestamp() });
+    }
+  }).catch(() => {});
+}
+
+async function resolverSinConexion(db, pistola, dia) {
+  await db.collection('errores').doc(`sin_conexion_${pistola}_${dia}`).update({ resuelto: true }).catch(() => {});
 }
 
 async function anotarError(db, e) {
@@ -179,10 +205,16 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
   let ultimoControl = 0;
   let okControl = null;
   let vivoControl = null;
+  let sinConexion = {}; // pistolas con bus en el patio y sin nada en Dhemax (se escribe en config/dhemax)
   let enchufadasPrev = {}; // enchufadas de la última lectura buena (conserva `desde`)
   if (escribe) {
-    try { enchufadasPrev = (await db.doc('config/dhemax').get()).data()?.enchufadas ?? {}; } catch { /* sin previas */ }
+    try {
+      const prev = (await db.doc('config/dhemax').get()).data();
+      enchufadasPrev = prev?.enchufadas ?? {};
+      sinConexion = prev?.sinConexion ?? {}; // las marcas siguen entre corridas (para resolver sus avisos)
+    } catch { /* sin previas */ }
   }
+  let ultimoPatio = 0;
   const control = async (datos) => {
     if (!escribe) return;
     await db.doc('config/dhemax').set({ ...datos, ultimaSync: FS.FieldValue.serverTimestamp() });
@@ -350,14 +382,34 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
       .map(([p, x]) => [p, { soc: x.soc, dato: x.dato, si: inicialEnCurso(p) }]));
     // Con la pasada fallida no se reescriben enchufadas viejas (se manda vacío; la app tampoco confía si ok=false).
     const enchufadas = vivoFresco ? enchufadasDe(vivo, enchufadasPrev, vivoLeido) : {};
+    // Patio con bus y Dhemax sin conexión (solo en vivo): un get cada 5 min; con patio viejo o falla no se cambia nada.
+    if (escribe && vueltas == null && vivoFresco && Date.now() - ultimoPatio >= SIN_CONEXION_CADA_MS) {
+      ultimoPatio = Date.now();
+      try {
+        const d = (await db.doc('marquesinas/estado').get()).data();
+        const patioViejo = !(d && aMs(d.actualizado) && Date.now() - aMs(d.actualizado) < 10 * 60000);
+        const patioBuses = patioViejo ? {} : Object.fromEntries(Object.entries(d.buses ?? {})
+          .map(([k, b]) => [k, { pistola: b.pistola, ppu: k, estado: b.estado, desde: aMs(b.desde) }]));
+        const nuevo = patioViejo ? {} : sinConexionDe({ patioBuses, vivo, cargas, ahora: Date.now() });
+        const plan = planSinConexion({ previas: sinConexion, nuevo, patioViejo, dia: diaChile().replace(/-/g, '') });
+        for (const p of plan.avisar) {
+          console.log(`   ⚠️ ${p}: el patio muestra un bus y el cargador no registró nada`);
+          await avisarSinConexion(db, p, plan.actual[p]);
+        }
+        for (const { pistola, dia } of plan.resolver) await resolverSinConexion(db, pistola, dia);
+        sinConexion = plan.actual;
+      } catch (e) {
+        console.log(`   sin conexión Dhemax: no pude leer el patio (${String(e.message).slice(0, 80)})`);
+      }
+    }
     if (vivoFresco) enchufadasPrev = enchufadas;
     const firmaVivo = JSON.stringify([Object.entries(vivoApp).map(([p, x]) => [p, x.soc, x.si]),
-      Object.entries(enchufadas).map(([p, x]) => [p, x.estado])]);
+      Object.entries(enchufadas).map(([p, x]) => [p, x.estado]), firmaSinConexion(sinConexion)]);
     const desdeControl = Date.now() - ultimoControl;
     if (desdeControl >= CONTROL_MS || okControl !== ok || (firmaVivo !== vivoControl && desdeControl >= VIVO_MS)) {
       vivoControl = firmaVivo;
       await control({
-        ok, error, vivo: vivoApp, enchufadas,
+        ok, error, vivo: vivoApp, enchufadas, sinConexion,
         cargando: Object.values(vivo).filter((x) => /charg/i.test(x?.estado ?? '')).length,
         cargas: Object.keys(cargas).length,
         medicion: { atraso: medicion.atrasoMediano, intervalo: medicion.intervaloMediano, enCurso, n: atrasos.length },

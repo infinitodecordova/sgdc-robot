@@ -90,6 +90,14 @@ export function gpsInutil(b, fallasBus, ahora) {
     || b.lat == null || b.lng == null || b.posFecha == null || ahora - b.posFecha > POS_MAX_MS);
 }
 
+/// ¿La posición está simplemente vieja o falta (bus apagado o sin datos), sin que digiCAR la marque pegada ni mala?
+/// Distinto de "GPS pegado": se usa solo para el texto del log.
+export function posicionVieja(b, fallasBus, ahora) {
+  const tipo = fallasBus?.tipo;
+  if (!b || b.gpsPegado || tipo === 'GPS_PEGADO' || (tipo && FALLAS_GPS.has(tipo)) || b.posInvalida) return false;
+  return b.lat == null || b.lng == null || b.posFecha == null || ahora - b.posFecha > POS_MAX_MS;
+}
+
 /// Odómetro de digiCAR confiable: lectura de ≤ 10 min y no pegado (misma idea que digicar_sync: ODOMETRO_PEGADO).
 export const odoFresco = (b, ahora) => b?.odometro != null && b.odoFecha != null && ahora - b.odoFecha <= ODO_MAX_MS && b.odoPegado !== true;
 
@@ -136,12 +144,14 @@ export function decidirLiberacion({ pistola, dhemaxVivo = null, digicarBus = nul
 
   // GPS que no sirve: el odómetro es la prueba de movimiento (avanzó ≥ ODO_MIN_KM desde la partida).
   if (gpsInutil(b, fallasBus, ahora)) {
-    if (!odoFresco(b, ahora)) return no('GPS pegado y sin odómetro confiable');
-    if (odoPartida == null) return { liberar: false, motivo: 'GPS pegado: anotando odómetro de partida', anotarOdo: true };
+    // Dos casos distintos para el log: GPS pegado (se mueve y no se sabe dónde) o posición vieja (bus apagado o sin datos).
+    const etq = posicionVieja(b, fallasBus, ahora) ? 'posición vieja (bus apagado o sin datos)' : 'GPS pegado';
+    if (!odoFresco(b, ahora)) return no(`${etq} y sin odómetro confiable`);
+    if (odoPartida == null) return { liberar: false, motivo: `${etq}: anotando odómetro de partida`, anotarOdo: true };
     const km = b.odometro - odoPartida;
-    if (km < ODO_MIN_KM) return no('GPS pegado y el odómetro no avanza');
-    if (b.odoFecha <= pistola.desde) return no('GPS pegado: el odómetro es anterior al fin de la carga');
-    return { liberar: true, motivo: `ok: odómetro avanzó ${kmTexto(km)} km (GPS pegado)` };
+    if (km < ODO_MIN_KM) return no(`${etq} y el odómetro no avanza`);
+    if (b.odoFecha <= pistola.desde) return no(`${etq}: el odómetro es anterior al fin de la carga`);
+    return { liberar: true, motivo: `ok: odómetro avanzó ${kmTexto(km)} km (${etq})` };
   }
 
   if (b.flotaActualizado == null || ahora - b.flotaActualizado > POS_MAX_MS) return no('digiCAR atrasado');
