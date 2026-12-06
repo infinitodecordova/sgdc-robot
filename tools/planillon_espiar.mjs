@@ -8,6 +8,8 @@
 //   node tools/planillon_espiar.mjs --expira 40                             además, deja la sesión
 //                                                                           quieta y cada 5 min revisa
 //                                                                           si sigue viva (hasta 40 min)
+//   node tools/planillon_espiar.mjs --servicios 1014-I,1014-R               mira otro servicio: todos los
+//                                                                           bloques del día, sin conductor
 // Si faltan ICR_USUARIO / ICR_CLAVE, los pregunta (la clave no se ve).
 // Muestra solo hora, despacho, real, PPU y nombre corto. Nunca el RUT. No muestra la respuesta del login.
 
@@ -43,6 +45,12 @@ function preguntar(texto, oculto = false) {
 const args = process.argv.slice(2);
 const iExp = args.indexOf('--expira');
 const minutosExpira = iExp >= 0 ? Math.max(5, Number(args[iExp + 1]) || 40) : 0;
+const iSrv = args.indexOf('--servicios');
+const idsServicios = iSrv >= 0 ? String(args[iSrv + 1] ?? '').trim() : '';
+if (iSrv >= 0 && !idsServicios) {
+  console.error('Falta el valor: --servicios 1014-I,1014-R');
+  process.exit(1);
+}
 
 const usuario = process.env.ICR_USUARIO || await preguntar('Usuario del ICR: ');
 const clave = process.env.ICR_CLAVE || await preguntar('Clave del ICR (no se ve): ', true);
@@ -59,6 +67,40 @@ try {
   const b = bloqueDeAhora(bloques, minutoChile());
   if (!b) console.log('Ahora no cae en ningún bloque.');
   else console.log(`Bloque actual según la hora: ${b.actual.nombre} · siguiente: ${b.siguiente?.nombre ?? '—'}`);
+
+  if (idsServicios) {
+    // --servicios: todos los bloques del día de otro servicio. Sin conductor (solo hora, despacho, real, PPU, estado).
+    let lista = [];
+    try {
+      lista = await s.servicios(idsServicios);
+    } catch (e) {
+      console.log(`Servicios (id=${idsServicios}): falló (${e.message})`);
+    }
+    if (!lista.length) lista = idsServicios.split(',').map((x) => x.trim()).filter(Boolean);
+    console.log(`Servicios (id=${idsServicios}): ${lista.join(', ')}`);
+    const flota = await flotaSemaforo();
+    console.log(flota ? `Buses del semáforo: ${flota.size} (★ = es nuestro)` : 'Sin serviceAccount.json: no marco cuáles son nuestros; muestro todo.');
+    const nuestros = [];
+    for (const servicio of lista) {
+      for (const bl of bloques) {
+        try {
+          const r = await s.bloque(servicio, bl.id, fecha);
+          console.log(`\n${servicio} · ${r.bloque || bl.nombre} (id ${bl.id}): ${r.salidas.length} salidas`);
+          for (const x of r.salidas) {
+            const mio = x.ppu && flota?.has(x.ppu) ? '★' : ' ';
+            console.log(` ${mio}${x.hora ?? '—'} · despacho ${x.despacho ?? '—'} · real ${x.real ?? '—'} · ${x.ppu ?? '—'} · ${x.estado ?? ''}`);
+            if (mio === '★' || (!flota && x.ppu)) nuestros.push(`${x.ppu} → ${servicio} ${x.hora ?? x.despacho ?? '—'} (${r.bloque || bl.nombre})`);
+          }
+        } catch (e) {
+          console.log(`\n${servicio} · bloque ${bl.nombre}: falló (${e.message})`);
+        }
+      }
+    }
+    console.log(`\nNuestros buses en ${idsServicios}${flota ? '' : ' (todos los con PPU, sin flota)'}: ${nuestros.length}`);
+    for (const n of nuestros) console.log(`  ${n}`);
+    console.log('\nListo (no se escribió nada).');
+    process.exit(0);
+  }
 
   // Servicios de cada sentido, como los pide la página (despacho-planillon.html?id=…).
   const servicios = [];

@@ -110,6 +110,7 @@ export async function autoQuitarOT(db, cargasSgdc, { leerBuses = null, ahora = n
         ...Object.fromEntries(Object.entries(cambios).map(([k, v]) => [k, v.despues])),
         lugar: null,
         condicionPor: null,
+        condicionQuitada: FieldValue.serverTimestamp(), // para que el robot de San Carlos no la vuelva a poner por una salida anterior
         actualizado: FieldValue.serverTimestamp(),
         actualizadoPor: 'robot',
         actualizadoPorNombre: 'Robot OT',

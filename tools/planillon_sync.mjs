@@ -4,11 +4,12 @@
 // Usuario y clave NUNCA van en un archivo: variables ICR_USUARIO e ICR_CLAVE (secretos en GitHub).
 // El repo es público y sus logs también: el log muestra PPU y horas, nunca nombres de conductores.
 //
-// Modo loop (workflow planillon.yml): una pasada cada 3 min durante ~55 min o hasta que termine el
-// horario (HORARIO, hora de Chile). Fuera de horario sale al tiro.
+// Modo loop (workflow planillon.yml): una pasada cada 3 min durante ~55 min y se encadena. Corre las 24 h
+// (desde el 06-12, decisión del usuario: el servicio 1004 tiene salidas de 00:00 a 04:00); HORARIO queda
+// por si hay que volver a acotarlo (desde == hasta = todo el día).
 //   node planillon_sync.mjs --loop --cada 180
-// Cada pasada lee de los servicios de los dos sentidos (R: 1040-R, 1043-R y sus FTS, salen del terminal;
-// I: 1040-I, 1043-I y sus FTS, vienen del cabezal) el bloque actual y el siguiente (y el anterior en los
+// Cada pasada lee de los servicios de los dos sentidos (R: 1040-R, 1043-R, 1014-R, 1004-R y sus FTS, salen del terminal;
+// I: 1040-I, 1043-I, 1014-I, 1004-I y sus FTS, vienen del cabezal) el bloque actual y el siguiente (y el anterior en los
 // primeros 15 min del bloque). Sentido R va en buses.PPU con conductor; sentido I en buses.PPU.viene SIN
 // conductor (la salida real del cabezal sale de digiCAR → salioDe).
 // Escribe planillon/hoy SOLO si cambió algo, máximo 1 vez cada 3 min, más un control cada 15 min.
@@ -27,14 +28,16 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { leerFlota } from './flota_ppus.mjs';
+import { autoSanCarlos, nuevoEstado } from './auto_san_carlos.mjs';
 import readline from 'node:readline';
 import {
   CAMPO_SERVICIOS, SERVICIOS_I, SERVICIOS_R, SesionIcr, bloqueDeAhora, diaChile, esErrorDeRed, fechaIcr, minutoChile,
   sentidoDe,
 } from './planillon_icr.mjs';
 
-/// Horario del robot (hora de Chile, minutos desde medianoche). Cruza la medianoche: 05:00 → 00:30.
-export const HORARIO = { desde: 5 * 60, hasta: 30 };
+/// Horario del robot (hora de Chile, minutos desde medianoche). 24 h desde el 06-12 (antes 05:00 → 00:30):
+/// desde == hasta significa todo el día.
+export const HORARIO = { desde: 0, hasta: 0 };
 
 const ESCRITURA_MIN_MS = 3 * 60 * 1000 - 10000; // máx. 1 escritura cada ~3 min (10 s de holgura)
 const CONTROL_MS = 15 * 60 * 1000; // aunque no cambie nada, para que la app lo vea vigente
@@ -58,6 +61,7 @@ function preguntar(texto, oculto = false) {
 }
 
 export function enHorario(d = new Date()) {
+  if (HORARIO.desde === HORARIO.hasta) return true; // 24 h
   const m = minutoChile(d);
   return HORARIO.desde < HORARIO.hasta ? m >= HORARIO.desde && m < HORARIO.hasta : m >= HORARIO.desde || m < HORARIO.hasta;
 }
@@ -65,6 +69,7 @@ export function enHorario(d = new Date()) {
 /// Minutos que faltan para que termine el horario (0 si está fuera).
 function minutosHastaFin(d = new Date()) {
   if (!enHorario(d)) return 0;
+  if (HORARIO.desde === HORARIO.hasta) return Infinity; // 24 h: solo manda el tope de la corrida
   const m = minutoChile(d);
   return m < HORARIO.hasta ? HORARIO.hasta - m : 24 * 60 - m + HORARIO.hasta;
 }
@@ -306,6 +311,7 @@ export async function correrPlanillon({
   let avisoBloque = false;
   let lecturasDigicar = 0;
   let notas = []; // lo que pasó en la pasada, para el log
+  const estadoSanCarlos = nuevoEstado(); // OT San Carlos al salir en 114/104: qué salidas ya se procesaron
   const sesion = new SesionIcr(usuario, claveIcr);
 
   /// Lee los bloques que tocan y actualiza `salidas`. Devuelve el bloque actual (o null).
@@ -417,6 +423,11 @@ export async function correrPlanillon({
       console.warn(`[${horaChile()}] Planillón: falló otra vez: ${e.message}`);
     }
 
+    // Salió en 114 (1014-R) o 104 (1004-R) → OT San Carlos. Sin lecturas si no hay salida nueva; un error no bota la pasada.
+    if (ok && escribe) {
+      const n114 = await autoSanCarlos(db, salidas, { dia, estado: estadoSanCarlos });
+      if (n114) notas.push(`OT San Carlos a ${n114} bus${n114 === 1 ? '' : 'es'}`);
+    }
     const buses = armarBuses(salidas);
     const firma = JSON.stringify(ordenado({ ok, error, buses }));
     const desde = Date.now() - ultimaEscritura;

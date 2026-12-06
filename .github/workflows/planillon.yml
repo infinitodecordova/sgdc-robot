@@ -1,8 +1,7 @@
 # Planillón de despacho ICR: a qué hora sale cada bus del semáforo y con qué conductor (planillon/hoy).
-# Cada corrida hace una pasada cada 3 min durante ~55 min o hasta que termine el horario
-# (05:00–00:30, hora de Chile; mismo horario que HORARIO en planillon_sync.mjs). Fuera de horario sale
-# al tiro sin leer nada.
-# Respaldo: el vigilante del SGDC (sgdc.yml) lo lanza si en horario no está corriendo.
+# Cada corrida hace una pasada cada 3 min durante ~55 min y encadena la siguiente. 24 h desde el 06-12
+# (decisión del usuario: el servicio 1004 tiene salidas de 00:00 a 04:00; antes 05:00–00:30).
+# Respaldo: el vigilante del SGDC (sgdc.yml) lo lanza a cualquier hora si no está corriendo.
 # Secretos: FIREBASE_SERVICE_ACCOUNT, ICR_USUARIO e ICR_CLAVE.
 # El repo es público: el log nunca muestra nombres de conductores (ni RUT, que ni se guarda).
 name: Planillón (despacho ICR)
@@ -29,19 +28,16 @@ jobs:
     # 330: el paso principal tiene su tope de 60 min; el resto es para los reintentos al encadenar.
     timeout-minutes: 330
     steps:
-      - name: ¿Es horario? (hora de Chile)
+      - name: ¿Hay clave? (24 h, sin horario)
         id: horario
         env:
           HAY_CLAVE: ${{ secrets.ICR_USUARIO != '' && secrets.ICR_CLAVE != '' }}
         run: |
-          hm=$((10#$(TZ=America/Santiago date +%H%M)))
           if [ "$HAY_CLAVE" != "true" ]; then
             echo "Faltan los secretos ICR_USUARIO / ICR_CLAVE: no se lee ni se encadena."
-          elif [ $hm -ge 500 ] || [ $hm -lt 30 ]; then
-            echo "si=1" >> "$GITHUB_OUTPUT"
-            echo "En horario ($hm): se lee el planillón."
           else
-            echo "Fuera de horario ($hm): no se lee el planillón."
+            echo "si=1" >> "$GITHUB_OUTPUT"
+            echo "Se lee el planillón (24 h)."
           fi
       - uses: actions/checkout@v5
         if: steps.horario.outputs.si == '1'
@@ -63,12 +59,12 @@ jobs:
           ICR_CLAVE: ${{ secrets.ICR_CLAVE }}
         timeout-minutes: 60
         run: node planillon_sync.mjs --loop --cada 180
-      # El cron de GitHub se atrasa o se salta pasadas: si sigue el horario, la corrida deja pedida
+      # El cron de GitHub se atrasa o se salta pasadas: la corrida deja pedida
       # la siguiente (queda en cola por la concurrencia). Encadena aunque el paso anterior falle (una falla puntual no corta la cadena; el job queda rojo).
-      - name: Encadenar la siguiente corrida si sigue el horario
+      - name: Encadenar la siguiente corrida
         if: ${{ !cancelled() && steps.instalar.outcome == 'success' && steps.horario.outputs.si == '1' }}
         env:
           GH_TOKEN: ${{ github.token }}
         # Si GitHub falla, reintenta a los 5, 10 y 15 min y luego cada 30 (ver tools/encadenar.sh).
         timeout-minutes: 270
-        run: bash tools/encadenar.sh planillon.yml planillon
+        run: bash tools/encadenar.sh planillon.yml siempre

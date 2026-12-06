@@ -23,6 +23,7 @@ import { SerieDigicar } from './digicar_serie.mjs';
 import { leerFlota } from './flota_ppus.mjs';
 import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelDia } from './digicar_fallas.mjs';
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
+import { autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
 import {
   CLAVES_SERIE, CLAVES_ATRIBUTO, leerExtra, ubicarEnTerminal, aprenderGeocerca, kmRutas, campoBateria, saludDeBus, SeguimientoSalud,
 } from './digicar_datos.mjs';
@@ -56,11 +57,13 @@ function metros(a, b) {
 
 /// Lugares fijos donde puede estar un bus. tipo 'taller': todo bus ahí está en taller.
 /// Se pueden agregar más en Firestore (config/lugares → lista: [{nombre, lat, lng, radio, tipo}]).
-const LUGARES = [
+export const LUGARES = [
   { nombre: 'Taller Santa Cecilia', lat: -33.556244, lng: -70.576561, radio: 200, tipo: 'taller' },
   { nombre: 'Terminal San Carlos', lat: -33.589034870223834, lng: -70.54126717332171, radio: 300, tipo: 'terminal' },
   { nombre: 'Pie Andino', lat: -33.60321443100362, lng: -70.55378241397715, radio: 300, tipo: 'terminal' },
   { nombre: 'Cabezal Juanita', lat: -33.63569611936604, lng: -70.61039566169755, radio: 300, tipo: 'cabezal' },
+  { nombre: 'Cabezal Campo de Deportes / Suárez Mujica', lat: -33.46025965727631, lng: -70.60977773917172, radio: 300, tipo: 'cabezal' },
+  { nombre: 'Cabezal Providencia / Suecia', lat: -33.42067646471946, lng: -70.60782290455984, radio: 300, tipo: 'cabezal' },
 ];
 const RADIO_CERCA = 800; // metros: "Cerca de …"
 
@@ -660,6 +663,7 @@ export async function correrDigicarEnVivo({
   const fallas = await iniciarFallas(db);
   // Vueltas (digicar/vueltas): 1 lectura por corrida; se escribe al cerrar vueltas (agrupado, máx. 1 cada 5 min).
   const vueltas = await iniciarVueltas(db);
+  const estadoSanCarlos = nuevoEstadoSanCarlos(); // OT San Carlos por GPS: qué llegadas ya se procesaron
   // Salud de la batería y pastillas (digicar/salud): 1 lectura por corrida; se escribe como mucho 1 vez por hora.
   const salud = await iniciarSalud(db);
   let pasadaAnteriorMs = ms(guardado.actualizado) ?? 0; // hora de la pasada de `anterior` (para no medir con datos viejos)
@@ -727,6 +731,8 @@ export async function correrDigicarEnVivo({
       const ahoraMs = Date.now();
       pasadaAnteriorMs = ahoraMs;
       await pasadaVueltas({ db, vueltas, buses, previos, ahoraMs, FieldValue }); // nunca lanza
+      // OT San Carlos si lleva >= 10 min en el Terminal San Carlos; sin lecturas si no hay candidato; nunca lanza
+      await autoSanCarlosGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoSanCarlos });
       await bitacora.registrar(buses, ahoraMs); // nunca lanza
       serie.registrar(buses, ahoraMs);
       await serie.guardar(ahoraMs); // nunca lanza

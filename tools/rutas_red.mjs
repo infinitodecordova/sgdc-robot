@@ -4,7 +4,7 @@
 //
 // Con eso, para cada bus en ruta se calcula en qué recorrido y sentido va, y cuántos km le faltan.
 
-const RUTAS = ['F10', 'F13'];
+const RUTAS = ['F10', 'F13', '114', '104'];
 const url = (r) => `https://www.red.cl/restservice_v2/rest/conocerecorrido?codsint=${r}`;
 const DIA = 24 * 3600 * 1000;
 const MAX_DIST_RUTA = 120; // metros: más lejos que esto del trazado = no va en ese recorrido
@@ -50,22 +50,38 @@ export async function cargarRutas(db, FieldValue) {
   const fresco = g?.rutas && g?.fecha?.toMillis && Date.now() - g.fecha.toMillis() < DIA;
   let planos = g?.rutas ?? null;
   if (!fresco) {
-    try {
-      const nuevos = {};
-      for (const r of RUTAS) {
+    // Ruta por ruta: si una falla o viene corta, se conserva el trazado guardado de esa ruta y se sigue con las demás.
+    const nuevos = {};
+    const fallaron = [];
+    for (const r of RUTAS) {
+      try {
         const c = new AbortController();
         const t = setTimeout(() => c.abort(), 15000);
         const resp = await fetch(url(r), { signal: c.signal }).finally(() => clearTimeout(t));
-        if (!resp.ok) throw new Error(`red.cl respondió ${resp.status} para ${r}`);
+        if (!resp.ok) throw new Error(`red.cl respondió ${resp.status}`);
         const j = await resp.json();
-        nuevos[r] = { ida: aPlano(j.ida?.path), regreso: aPlano(j.regreso?.path) };
-        if (nuevos[r].ida.length < 20 || nuevos[r].regreso.length < 20) throw new Error(`trazado de ${r} vino vacío`);
+        const ruta = { ida: aPlano(j.ida?.path), regreso: aPlano(j.regreso?.path) };
+        if (ruta.ida.length < 20 || ruta.regreso.length < 20) throw new Error('el trazado vino vacío');
+        nuevos[r] = ruta;
+      } catch (e) {
+        fallaron.push(r);
+        console.warn(`Rutas Red: falló ${r} (${e.message})${g?.rutas?.[r] ? ', conservo el trazado guardado' : ''}.`);
+        if (g?.rutas?.[r]) nuevos[r] = g.rutas[r];
       }
-      planos = nuevos;
-      await ref.set({ rutas: nuevos, fecha: FieldValue.serverTimestamp() });
-      console.log('Rutas Red: trazados F10 y F13 actualizados.');
-    } catch (e) {
-      console.warn('Rutas Red: no se pudieron bajar los trazados:', e.message, planos ? '(uso los guardados)' : '');
+    }
+    if (fallaron.length < RUTAS.length) {
+      try {
+        planos = nuevos;
+        const kb = Math.round(JSON.stringify(nuevos).length / 1024);
+        if (kb > 700) console.warn(`Rutas Red: el documento pesa ~${kb} KB (cerca del tope de 1 MiB de Firestore).`);
+        await ref.set({ rutas: nuevos, fecha: FieldValue.serverTimestamp() });
+        const ok = RUTAS.filter((r) => !fallaron.includes(r));
+        console.log(`Rutas Red: trazados ${ok.join(', ') || 'ninguno'} actualizados (~${kb} KB)${fallaron.length ? `; sin actualizar: ${fallaron.join(', ')}` : ''}.`);
+      } catch (e) {
+        console.warn('Rutas Red: no se pudieron guardar los trazados:', e.message);
+      }
+    } else {
+      console.warn('Rutas Red: no se pudieron bajar los trazados', planos ? '(uso los guardados).' : '.');
     }
   }
   if (!planos) return null;

@@ -13,7 +13,7 @@ export const MAX_VUELTA_MIN = 240;
 export const MIN_KM = 5;
 export const MAX_KM = 120;
 export const MAX_USADO = 80;
-export const RUTAS = ['F10', 'F13', 'FTS'];
+export const RUTAS = ['F10', 'F13', 'FTS', '114', '104'];
 const MAX_VUELTAS = 4000;
 
 /// true si la vuelta no sirve para medir (duración o km raros, cargó en el camino, datos nulos).
