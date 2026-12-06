@@ -32,11 +32,11 @@
 // que consolidar, config/autoSgdc 1 + turno 1, y para Cuadra 4. Escrituras extra: turno 1 + actividad (1 por bus).
 
 import { Timestamp, FieldValue } from 'firebase-admin/firestore';
-import { chile, reasignarReservas } from './auto_correccion.mjs';
+import { cambiosTaller, chile, estadoTaller, reasignarReservas } from './auto_correccion.mjs';
 import { ventana } from './cierre_automatico.mjs';
 import { correccionDe } from './propuestas.mjs';
 import { pendientesDeTurnoCerrado } from './cuadra.mjs';
-import { calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, paraFirestore, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
+import { anotarAperturas, calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, paraFirestore, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
 
 // Sin hora de cierre (no pasa con turnos cerrados): el SGDC tiene que llegar 20 min después del fin de la ventana.
 const MARGEN_FIN_MIN = 20;
@@ -92,22 +92,60 @@ export function cortesSgdc(cargas) {
   return { cortadas, horas };
 }
 
+/// ¿El aviso del cierre habla de que el taller no estaba al día? Campo `tallerAtrasado` (lo pone el cierre) o, en
+/// avisos viejos, las frases exactas del cierre automático.
+export const avisoHablaTaller = (aviso) => aviso?.tallerAtrasado === true ||
+  /El taller tampoco estaba al día|el taller \(datos del/.test(aviso?.mensaje ?? '');
+
 /// ¿Se puede cerrar solo el aviso del cierre automático? Solo si se revisó con el SGDC, no hay problemas y el aviso
-/// sigue abierto y no habla del taller (esta revisión no lo comprueba).
-export function debeResolverCierre(aviso, { soloCargadores, problemas }) {
+/// sigue abierto. Si habla del taller (esta revisión no lo comprueba), solo con el reporte del taller al día
+/// después del cierre y sin PT por corregir en la foto (`tallerAlDia`).
+export function debeResolverCierre(aviso, { soloCargadores, problemas, tallerAlDia }) {
   if (soloCargadores || problemas !== 0 || !aviso || aviso.resuelto !== false) return false;
-  return !/taller/i.test(aviso.mensaje ?? '');
+  return !avisoHablaTaller(aviso) || tallerAlDia === true;
 }
 
-/// Cierra `errores/<avisoId>` si el SGDC confirmó el turno. 1 lectura. Devuelve true si lo resolvió.
-export async function resolverAvisoCierre(db, avisoId, confirmadas = 0, { soloCargadores = false, problemas = 0 } = {}) {
+/// Patentes de la foto cuya condición PT cambiaría con el reporte de taller (misma lógica que `cambiosTaller`).
+export function busesTallerPorRevisar(buses, enTaller) {
+  const norma = (p) => String(p ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return (buses ?? []).filter((b) => Object.keys(cambiosTaller(b, enTaller.has(norma(b.ppu ?? b.id)))).length)
+    .map((b) => norma(b.ppu ?? b.id));
+}
+
+/// Lee `taller/flota` (1 lectura) para un aviso de cierre: { alDia (reporte válido y posterior al cierre),
+/// porRevisar (patentes de la foto que cambiarían) }. Si la lectura falla: no al día (nunca corta la revisión).
+export async function leerTallerDelAviso(db, buses, cerradoEn, ahora = new Date()) {
+  try {
+    const t = (await db.doc('taller/flota').get()).data();
+    const est = estadoTaller(t, ahora);
+    const datos = t?.datos?.toDate?.() ?? null;
+    const alDia = est.ok && datos != null && cerradoEn != null && datos.getTime() >= cerradoEn.getTime();
+    return { alDia, porRevisar: alDia ? busesTallerPorRevisar(buses, est.enTaller) : [] };
+  } catch {
+    return { alDia: false, porRevisar: [] };
+  }
+}
+
+/// Cierra `errores/<avisoId>` si el SGDC confirmó el turno. 1 lectura (+ la del taller si el aviso lo menciona y se
+/// pasa `leerTaller`). Si el taller está al día pero la foto tiene PT por corregir, no resuelve y anota una vez
+/// "taller por revisar: …" (1 escritura). Devuelve true si lo resolvió.
+export async function resolverAvisoCierre(db, avisoId, confirmadas = 0, { soloCargadores = false, problemas = 0, tallerAlDia, leerTaller = null } = {}) {
   const ref = db.collection('errores').doc(avisoId);
   const aviso = (await ref.get()).data();
-  if (!debeResolverCierre(aviso, { soloCargadores, problemas })) return false;
+  const habla = avisoHablaTaller(aviso);
+  if (habla && tallerAlDia === undefined && leerTaller && aviso?.resuelto === false && !soloCargadores && problemas === 0) {
+    const r = await leerTaller();
+    tallerAlDia = r.alDia && !r.porRevisar.length;
+    if (r.alDia && r.porRevisar.length && !/taller por revisar:/.test(aviso.mensaje ?? '')) {
+      await ref.update({ mensaje: `${aviso.mensaje}\n\ntaller por revisar: ${r.porRevisar.join(', ')}.` });
+    }
+  }
+  if (!debeResolverCierre(aviso, { soloCargadores, problemas, tallerAlDia })) return false;
   await ref.update({
     resuelto: true, resueltoPor: 'Revisión de turno (SGDC)', resueltoEn: FieldValue.serverTimestamp(),
     mensaje: `${aviso.mensaje}\n\nConfirmado después con el SGDC: todo cuadra` +
-      `${confirmadas > 0 ? ` (${confirmadas} cargas confirmadas con el cargador)` : ''}.`,
+      `${confirmadas > 0 ? ` (${confirmadas} cargas confirmadas con el cargador)` : ''}` +
+      `${habla ? `${confirmadas > 0 ? ' y' : ','} taller al día después del cierre` : ''}.`,
   });
   console.log(`Aviso del cierre automático ${avisoId}: resuelto (el SGDC confirmó el turno).`);
   return true;
@@ -459,7 +497,7 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
       } else {
         let fallo = false;
         try {
-          deDhemax = await cargasDhemaxEntre(desde, finEfectivo);
+          deDhemax = await anotarAperturas(db, await cargasDhemaxEntre(desde, finEfectivo));
           // Ninguna carga en todo un turno es una respuesta vacía de Dhemax, no un turno sin cargas.
           if (deDhemax.length) dh = emparejar(t.buses ?? [], deDhemax, delTurno.filter((c) => c.pistola && c.inicio));
           else fallo = true;
@@ -572,7 +610,12 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
         revisado: FieldValue.serverTimestamp(),
       },
     });
-    if (!soloCargadores && !problemas.length) await resolverAvisoCierre(db, `cierre_${dia}_${t.turno}`, info.confirmadas.length);
+    if (!soloCargadores && !problemas.length) {
+      const cerrado = aFecha(t.cerradoEn);
+      await resolverAvisoCierre(db, `cierre_${dia}_${t.turno}`, info.confirmadas.length, {
+        leerTaller: () => leerTallerDelAviso(db, t.buses, cerrado, ahora),
+      });
+    }
     if (!problemas.length && !info.erroresSgdc.length) continue;
     if (!problemas.length) {
       // Solo errores del SGDC: lo anotado está bien; se deja como aviso informativo.

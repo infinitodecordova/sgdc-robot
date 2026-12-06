@@ -40,6 +40,10 @@ const CONTINUA_PCT = 2; // … en el % donde quedó la anterior (±)
 const KWH_MIN = 1; // menos que esto es un intento fallido (SRSC39 22-11: 1 min, 0 kWh): no cuenta como carga
 export const OTRA_PISTOLA_PCT = 3; // % inicial para sugerir que la pistola se anotó mal
 export const PROBABLE_PCT = 5; // % inicial anotado vs el del cargador para "probable"
+// Dhemax a veces registra la carga tarde (25-11 en la mañana: 15–35 min) y entonces su % inicial es el de ese
+// momento, ya avanzada (4–9 puntos de más). Hasta 12 min de atraso calzó siempre con el SGDC (±1). Vive aquí (sin
+// imports cíclicos); dhemax_inicial.mjs lo reexporta.
+export const ATRASO_MAX_MIN = 12;
 export const ESTRICTO_PCT = 3; // para corregir sin preguntar (cierre automático)
 const AMBIGUO_PCT = 2; // si otro reparto calza a menos de esto del mejor y cambia una carga de dueño, es ambigua
 const PESO_FINAL = 0.5; // el % final pesa la mitad (a veces se anota la meta), y como máximo 10 puntos
@@ -98,6 +102,23 @@ export async function cargasDhemaxEntre(desde, hasta) {
   return [...unicas.values()].sort((x, y) => ms(x.inicio) - ms(y.inicio));
 }
 
+/// Le pone `ap` (cuándo el robot de Dhemax vio la carga por primera vez, de `dhemax/hoy`) a cada carga, para saber si
+/// Dhemax la registró tarde y su % inicial no sirve. 1 lectura. Si no se puede leer o la carga ya no está en
+/// `dhemax/hoy` queda sin `ap` (se trata como siempre). Nunca lanza.
+let hoyCache = null; // { t, cargas }: una sola lectura de dhemax/hoy por pasada
+const HOY_CACHE_MS = 2 * 60000;
+export async function anotarAperturas(db, cargas, ahora = Date.now()) {
+  try {
+    if (!hoyCache || ahora - hoyCache.t > HOY_CACHE_MS) {
+      hoyCache = { t: ahora, cargas: (await db.doc('dhemax/hoy').get()).data()?.cargas ?? {} };
+    }
+    for (const c of cargas) if (hoyCache.cargas[String(c.tr)]?.ap != null) c.ap = hoyCache.cargas[String(c.tr)].ap;
+  } catch { /* sin `ap`: como antes */ }
+  return cargas;
+}
+/// Solo para pruebas: olvida la caché de dhemax/hoy.
+export const olvidarAperturas = () => { hoyCache = null; };
+
 const EN_CURSO_SIN_VIVO_MIN = 10; // sin el vivo: en curso si la última lectura es de hace menos que esto
 
 /// Marca `enCurso` en las cargas que siguen cargando: la última de cada pistola que está "Charging" en el vivo.
@@ -146,10 +167,14 @@ function sesiones(cargas) {
       u.ppuSgdc ??= c.ppuSgdc ?? null;
       u.siSgdc ??= c.siSgdc ?? null;
       u.enCurso = !!c.enCurso;
+      u.ap ??= c.ap ?? null;
     } else {
       l.push({
         pistola: c.pistola, si: c.socIni, sf: c.socFin, kwh: c.kwh, ini: ms(c.inicio), fin: ms(c.fin),
         tr: [c.tr], ppuSgdc: c.ppuSgdc ?? null, siSgdc: c.siSgdc ?? null, enCurso: !!c.enCurso,
+        ap: c.ap ?? null,
+        // Registrada tarde por Dhemax: su % inicial no sirve (ver ATRASO_MAX_MIN).
+        siTarde: c.ap != null && ms(c.inicio) != null && c.ap - ms(c.inicio) > ATRASO_MAX_MIN * MIN,
       });
     }
     porPistola.set(c.pistola, l);
@@ -314,12 +339,16 @@ export function emparejar(buses, dhemax, sgdc = [], patio = []) {
     // Si el cargador parte más arriba que el SGDC (o que lo anotado) le falta el primer tramo: "inicio sin dato", no
     // una diferencia. Se usa el inicial del SGDC o el anotado.
     const ref = c.dueno.fuente === 'sgdc' && c.siSgdc != null ? c.siSgdc : b.pctInicial;
-    const inicioSinDato = ref != null && c.si != null && c.si - ref > TOL_INICIO;
+    // Si Dhemax la registró tarde (`siTarde`, ver sesiones) su % inicial no sirve ni para descartar ni para corregir:
+    // se decide por pistola + horario + % final, y solo si el dueño no sale únicamente de lo anotado.
+    const tardeOk = c.siTarde && c.dueno.fuente !== 'anotado' && b.pctFinal != null && c.sf != null &&
+      calzaFinal(b.pctFinal, c.sf);
+    const inicioSinDato = !c.siTarde && ref != null && c.si != null && c.si - ref > TOL_INICIO;
     if (inicioSinDato) {
       c.inicioSinDato = true;
       c.siRef = ref;
     }
-    const estricta = !inicioSinDato && (b.pctInicial == null || c.si == null || Math.abs(c.si - b.pctInicial) <= ESTRICTO_PCT);
+    const estricta = !inicioSinDato && (tardeOk || b.pctInicial == null || c.si == null || Math.abs(c.si - b.pctInicial) <= ESTRICTO_PCT);
     // Por lo anotado no es evidencia independiente: queda "probable".
     porBus.set(b.id ?? ppu, {
       estado: c.dueno.fuente === 'anotado' ? 'probable' : 'confirmada', estricta, carga: c, opciones: [c],
@@ -350,11 +379,12 @@ export function emparejar(buses, dhemax, sgdc = [], patio = []) {
     const cand = ses.filter((x) => x.pistola === pistola && libre(x));
     if (!cand.length) continue;
     const costo = (b, x) => {
+      // Carga registrada tarde: su % inicial no sirve; solo vale si el % final anotado calza.
+      const fin = b.incidencia === 'CAMBIO' ? b.pctCambio : b.pctFinal; // con cambio de pistola, esta parte termina en el % del cambio
+      if (x.siTarde) return fin != null && x.sf != null && calzaFinal(fin, x.sf) ? 0 : null;
       if (x.si == null) return null;
       let c = Math.abs(x.si - b.pctInicial);
       if (c > PROBABLE_PCT) return null;
-      // Con cambio de pistola, esta primera parte termina en el % del cambio (no en el % final).
-      const fin = b.incidencia === 'CAMBIO' ? b.pctCambio : b.pctFinal;
       if (fin != null && x.sf != null) c += PESO_FINAL * Math.min(Math.abs(x.sf - fin), 10);
       return c;
     };
@@ -392,7 +422,7 @@ export function emparejar(buses, dhemax, sgdc = [], patio = []) {
         return;
       }
       usadas.add(x);
-      porBus.set(id, { estado: 'probable', estricta: Math.abs(x.si - b.pctInicial) <= ESTRICTO_PCT, carga: x, opciones: [x] });
+      porBus.set(id, { estado: 'probable', estricta: !x.siTarde && Math.abs(x.si - b.pctInicial) <= ESTRICTO_PCT, carga: x, opciones: [x] });
     });
   }
   // Sin % inicial: solo si en su pistola sobra una única carga libre (y ningún otro bus sin % la pide).

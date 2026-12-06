@@ -15,6 +15,7 @@
 import {
   ETIQUETAS, adminEnTurno, crearEsEspecial, fmt, perteneceAlTurno, turnoACorregir, turnoAnteriorEnEspera, turnoManual, ultimoCierre, yaCerrado,
 } from './auto_correccion.mjs';
+import { ATRASO_MAX_MIN } from './dhemax_cruce.mjs';
 
 const TOLERANCIA = 2; // puntos de %
 const RECIENTE_MIN = 30; // carga que partió hace más que esto: ya no se mira (la corrige el SGDC)
@@ -24,7 +25,7 @@ const DESPUES_MIN = 15; // … o hasta esto después
 // Dhemax a veces registra la carga tarde (25-11 en la mañana: 15–35 min) y entonces su % inicial es el de ese
 // momento, ya avanzada (4–9 puntos de más; se nota en los kWh por punto). Hasta 12 min de atraso calzó siempre
 // con el SGDC (±1).
-export const ATRASO_MAX_MIN = 12;
+export { ATRASO_MAX_MIN };
 const MIN = 60000;
 
 const aMs = (t) => (t?.toMillis ? t.toMillis() : t instanceof Date ? t.getTime() : typeof t === 'number' ? t : null);

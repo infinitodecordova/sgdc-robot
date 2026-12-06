@@ -22,7 +22,7 @@
 import {
   chile, cambiosSgdc, cambiosJornada, condicionDe, condicionPorTaller, estadoTaller, ptDePersona, jornadaDe, reasignarReservas, ultimoCierre, turnoManual, ETIQUETAS, fmt, yaCerrado,
 } from './auto_correccion.mjs';
-import { calzaFinal, cargasDhemaxEntre, emparejar, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga, finalDudoso } from './dhemax_cruce.mjs';
+import { anotarAperturas, calzaFinal, cargasDhemaxEntre, emparejar, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga, finalDudoso } from './dhemax_cruce.mjs';
 import { docsSemaforo } from './semaforo_vivo.mjs';
 
 const PERSISTENTES = new Set(['PT', 'AV', 'FS', 'PIEA', 'TSC']);
@@ -118,7 +118,10 @@ export async function confirmarCierre(db, batch, turno, dia) {
 }
 
 /// Aviso para el admin (sale en ERRORES, con el contador). Uno por turno.
-async function avisar(db, id, mensaje) {
+/// Campo extra del aviso cuando el taller no estaba al día (la revisión lo mira para resolverlo).
+export const avisoTaller = (tallerOk) => (tallerOk ? {} : { tallerAtrasado: true });
+
+async function avisar(db, id, mensaje, extra = {}) {
   const { FieldValue } = await import('firebase-admin/firestore');
   await db.collection('errores').doc(`cierre_${id}`).set({
     origen: 'cierre automático',
@@ -131,6 +134,7 @@ async function avisar(db, id, mensaje) {
     usuarios: FieldValue.arrayUnion('robot'),
     veces: FieldValue.increment(1),
     resuelto: false,
+    ...extra,
   }, { merge: true });
   console.log('Aviso al admin:', mensaje);
 }
@@ -264,7 +268,7 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
         const c = x.data();
         if (c.pistola && /camilo/i.test(String(c.terminal ?? 'Camilo'))) sgdcParcial.push({ ...c, inicio: aFecha(c.inicio), fin: aFecha(c.fin) });
       }
-      const todasDh = await cargasDhemaxEntre(desde, hasta);
+      const todasDh = await anotarAperturas(db, await cargasDhemaxEntre(desde, hasta));
       // Ninguna carga en todo un turno es una respuesta vacía de Dhemax: se cierra como antes.
       if (!todasDh.length) throw new Error('Dhemax no trajo ninguna carga del turno');
       const deDhemax = todasDh.filter((c) => !corte || c.inicio > corte);
@@ -435,12 +439,7 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
     // Lo comprobó con los cargadores: avisa solo si corrigió algo o quedó algo sin comprobar.
     const conCarga = docs.map((x) => ({ id: x.id, ...x.data() })).filter((b) => PISTOLAS.has(b.coordenada));
     const sinComprobar = conCarga.filter((b) => !porDhemax.has(b.id)).map((b) => {
-      const r = dh.porBus.get(b.id);
-      const ppu = b.ppu ?? b.id;
-      if (r?.estado === 'ambigua') return `${ppu} (${b.coordenada}: dos cargas posibles)`;
-      if (r?.estado === 'probable') return `${ppu} (${b.coordenada}: el % inicial no calza del todo)`;
-      if (r?.otraPistola) return `${ppu} (anotado en ${b.coordenada}; ¿fue en ${r.otraPistola.pistola}?)`;
-      return `${ppu} (${b.coordenada}: el cargador no tiene una carga que calce)`;
+      return motivoSinComprobar(b, dh.porBus.get(b.id));
     });
     const sinAnotar = dh.sinAnotar.map((s) => textoCarga(s, (f) => hora(f).split(' ').pop()));
     if (corregidosDh.length || sinComprobar.length || sinAnotar.length || !tallerOk) {
@@ -452,7 +451,7 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
         `${sinComprobar.length ? ` Sin comprobar (quedaron como las anotaron): ${sinComprobar.join(' · ')}.` : ''}` +
         `${sinAnotar.length ? ` Cargas del cargador que nadie anotó: ${sinAnotar.join(' · ')}.` : ''}` +
         `${!tallerOk ? ` El taller tampoco estaba al día (datos del ${datosTaller ? hora(datosTaller) : '—'}).` : ''}` +
-        ' Revísalo en HISTORIAL DE TURNOS.');
+        ' Revísalo en HISTORIAL DE TURNOS.', avisoTaller(tallerOk));
     }
   } else if (!sgdcOk || !tallerOk) {
     const falta = [
@@ -462,8 +461,20 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
     await avisar(db, id,
       `Nadie cerró el turno ${nombre(turno)} del ${corta(dia)} y el robot lo cerró solo, pero no pudo comprobar ` +
       `${falta} porque el Power BI no estaba al día. Quedó con lo que anotaron los bomberos: ` +
-      `revísalo en HISTORIAL DE TURNOS.`);
+      `revísalo en HISTORIAL DE TURNOS.`, avisoTaller(tallerOk));
   }
+}
+
+/// Texto de un bus que el cargador no pudo comprobar (`r` = su resultado de emparejar()).
+export function motivoSinComprobar(b, r) {
+  const ppu = b.ppu ?? b.id;
+  if (r?.estado === 'ambigua') return `${ppu} (${b.coordenada}: dos cargas posibles)`;
+  if (r?.estado === 'probable') return `${ppu} (${b.coordenada}: el % inicial no calza del todo)`;
+  if (r?.otraPistola) return `${ppu} (anotado en ${b.coordenada}; ¿fue en ${r.otraPistola.pistola}?)`;
+  if (r?.estado === 'confirmada' && r.carga) {
+    return `${ppu} (${b.coordenada}: el cargador tiene la carga (inicio ${r.carga.si ?? '—'} %, anotado ${b.pctInicial ?? '—'} %))`;
+  }
+  return `${ppu} (${b.coordenada}: el cargador no tiene una carga que calce)`;
 }
 
 /// Qué cambiarle a un bus para que calce con su carga del cargador (Dhemax). Solo se llama con cargas que
@@ -475,8 +486,9 @@ export function cambiosDhemax(b, c) {
   const poner = (k, v) => {
     if (v != null && b[k] !== v) cambios[k] = { antes: b[k] ?? null, despues: v };
   };
-  // Si al cargador le falta el primer tramo (inicioSinDato), su % inicial no sirve: se deja el anotado.
-  if (!c.inicioSinDato && (b.pctInicial == null || Math.abs(b.pctInicial - c.si) > 2)) poner('pctInicial', c.si);
+  // Si al cargador le falta el primer tramo (inicioSinDato) o registró la carga tarde (siTarde), su % inicial no sirve:
+  // se deja el anotado.
+  if (!c.inicioSinDato && !c.siTarde && (b.pctInicial == null || Math.abs(b.pctInicial - c.si) > 2)) poner('pctInicial', c.si);
   if (!c.enCurso && !finalDudoso(c) && (b.pctFinal == null || !calzaFinal(b.pctFinal, c.sf))) poner('pctFinal', c.sf);
   const j = c.ini ? jornadaDe(new Date(c.ini)) : null;
   cambiosJornada(b, j, poner);
