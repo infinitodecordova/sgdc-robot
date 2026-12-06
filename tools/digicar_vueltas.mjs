@@ -63,7 +63,7 @@ export class SeguimientoVueltas {
         const [salida, socSalida, odoSalida] = abierta;
         delete this.abiertas[ppu];
         const vuelta = {
-          ppu, ruta: b.ultimaRuta?.ruta ?? null, minutos: Math.round((ahoraMs - salida) / 60000), socSalida, socVuelta: b.soc ?? null,
+          ppu, ruta: RUTAS.includes(b.ultimaRuta?.ruta) ? b.ultimaRuta.ruta : null, minutos: Math.round((ahoraMs - salida) / 60000), socSalida, socVuelta: b.soc ?? null,
           km: b.odometro != null && odoSalida != null ? Math.round((b.odometro - odoSalida) * 10) / 10 : null,
         };
         if (!descartarVuelta(vuelta)) {

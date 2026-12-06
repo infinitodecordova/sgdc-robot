@@ -4,13 +4,16 @@
 //
 // Con eso, para cada bus en ruta se calcula en qué recorrido y sentido va, y cuántos km le faltan.
 
-const RUTAS = ['F10', 'F13', '114', '104'];
+// F09 y F12 (apoyo a Pie Andino) se bajan igual, pero NO entran a ubicarEnRuta: comparten calles con las otras y solo se
+// reconocen por sus tramos exclusivos (ruta_apoyo.mjs).
+export const RUTAS_APOYO = ['F09', 'F12'];
+const RUTAS = ['F10', 'F13', '114', '104', ...RUTAS_APOYO];
 const url = (r) => `https://www.red.cl/restservice_v2/rest/conocerecorrido?codsint=${r}`;
 const DIA = 24 * 3600 * 1000;
 const MAX_DIST_RUTA = 120; // metros: más lejos que esto del trazado = no va en ese recorrido
 const MIN_AVANCE = 40; // metros que tiene que avanzar entre pasadas para saber el sentido
 
-function metros(a, b) {
+export function metros(a, b) {
   const R = 6371000;
   const rad = Math.PI / 180;
   const x = (b.lng - a.lng) * rad * Math.cos(((a.lat + b.lat) / 2) * rad);
@@ -32,7 +35,7 @@ function aPlano(path) {
 }
 
 /// Plano → puntos con km acumulados.
-function desplegar(plano) {
+export function desplegar(plano) {
   const pts = [];
   let km = 0;
   for (let i = 0; i + 1 < plano.length; i += 2) {
@@ -47,7 +50,8 @@ function desplegar(plano) {
 export async function cargarRutas(db, FieldValue) {
   const ref = db.doc('config/rutasRed');
   const g = (await ref.get()).data();
-  const fresco = g?.rutas && g?.fecha?.toMillis && Date.now() - g.fecha.toMillis() < DIA;
+  // Sin alguna de las rutas (p. ej. F09/F12 recién agregadas) no está fresco aunque sea de hoy.
+  const fresco = g?.rutas && RUTAS.every((r) => g.rutas[r]) && g?.fecha?.toMillis && Date.now() - g.fecha.toMillis() < DIA;
   let planos = g?.rutas ?? null;
   if (!fresco) {
     // Ruta por ruta: si una falla o viene corta, se conserva el trazado guardado de esa ruta y se sigue con las demás.
@@ -91,7 +95,7 @@ export async function cargarRutas(db, FieldValue) {
 }
 
 /// Punto más cercano del trazado: { dist (m), km (avance desde el inicio) }.
-function proyectar(t, p) {
+export function proyectar(t, p) {
   let mejor = { dist: Infinity, km: 0 };
   const rad = Math.PI / 180;
   const cos = Math.cos(p.lat * rad);
@@ -115,13 +119,14 @@ function proyectar(t, p) {
 
 /**
  * En qué recorrido y sentido va el bus, comparando con su posición anterior.
- * Devuelve { ruta, sentido: 'ida'|'regreso', faltaKm, totalKm } o null si no va por F10/F13.
+ * Devuelve { ruta, sentido: 'ida'|'regreso', faltaKm, totalKm } o null si no va por F10/F13/114/104.
  *   ida = de Juanita hacia Camilo Henríquez (vuelve al terminal); regreso = hacia Juanita.
  */
 export function ubicarEnRuta(rutas, actual, antes, previo) {
   if (!rutas || actual?.lat == null || actual?.lng == null) return null;
   const cand = [];
   for (const [ruta, s] of Object.entries(rutas)) {
+    if (RUTAS_APOYO.includes(ruta)) continue; // F09/F12 no se deciden por cercanía (ver ruta_apoyo.mjs)
     for (const sentido of ['ida', 'regreso']) {
       const t = s[sentido];
       const ahora = proyectar(t, actual);

@@ -23,7 +23,8 @@ import { SerieDigicar } from './digicar_serie.mjs';
 import { leerFlota } from './flota_ppus.mjs';
 import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelDia } from './digicar_fallas.mjs';
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
-import { autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
+import { autoPieAndinoGps, autoPieAndinoRuta, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
+import { calcularTramos, crearSeguimiento } from './ruta_apoyo.mjs';
 import {
   CLAVES_SERIE, CLAVES_ATRIBUTO, leerExtra, ubicarEnTerminal, aprenderGeocerca, kmRutas, campoBateria, saludDeBus, SeguimientoSalud,
 } from './digicar_datos.mjs';
@@ -339,7 +340,7 @@ async function leerLugares(db) {
   return [...LUGARES, ...extras.filter((l) => l?.lat != null && l?.lng != null && l?.nombre)];
 }
 
-/// Trazados F10 / F13 (se bajan de red.cl una vez al día).
+/// Trazados F10, F13, 114, 104, F09 y F12 (se bajan de red.cl una vez al día).
 async function leerRutas(db, FieldValue) {
   try {
     const { cargarRutas } = await import('./rutas_red.mjs');
@@ -639,6 +640,16 @@ export async function correrDigicarEnVivo({
   let anterior = guardado;
   const lugares = await leerLugares(db);
   const rutas = await leerRutas(db, FieldValue);
+  // F09/F12 (apoyo a Pie Andino): tramos exclusivos calculados una vez por corrida; el avance de cada bus queda en memoria.
+  let apoyo = crearSeguimiento([]);
+  try {
+    const tramosApoyo = calcularTramos(rutas);
+    apoyo = crearSeguimiento(tramosApoyo);
+    console.log(`F09/F12: ${tramosApoyo.length} tramos exclusivos (>= 1 km).`);
+  } catch (e) {
+    console.warn('F09/F12: no se pudieron calcular los tramos exclusivos:', e.message);
+  }
+  let apoyoAvisado = false;
 
   let firmaImpEscrita = firmaImportante(guardado.buses);
   let firmaMenEscrita = firmaMenor(guardado.buses);
@@ -664,6 +675,7 @@ export async function correrDigicarEnVivo({
   // Vueltas (digicar/vueltas): 1 lectura por corrida; se escribe al cerrar vueltas (agrupado, máx. 1 cada 5 min).
   const vueltas = await iniciarVueltas(db);
   const estadoSanCarlos = nuevoEstadoSanCarlos(); // OT San Carlos por GPS: qué llegadas ya se procesaron
+  const estadoPieAndino = nuevoEstadoSanCarlos(); // OT Pie Andino (GPS y F09/F12): qué llegadas y tramos ya se procesaron
   // Salud de la batería y pastillas (digicar/salud): 1 lectura por corrida; se escribe como mucho 1 vez por hora.
   const salud = await iniciarSalud(db);
   let pasadaAnteriorMs = ms(guardado.actualizado) ?? 0; // hora de la pasada de `anterior` (para no medir con datos viejos)
@@ -733,6 +745,20 @@ export async function correrDigicarEnVivo({
       await pasadaVueltas({ db, vueltas, buses, previos, ahoraMs, FieldValue }); // nunca lanza
       // OT San Carlos si lleva >= 10 min en el Terminal San Carlos; sin lecturas si no hay candidato; nunca lanza
       await autoSanCarlosGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoSanCarlos });
+      // OT Pie Andino: >= 10 min en el lugar, o F09/F12 por >= 1 km seguido en tramos exclusivos; nunca lanza
+      await autoPieAndinoGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoPieAndino });
+      try {
+        const detectados = apoyo.registrar(buses, ahoraMs);
+        // ultimaRuta F09/F12 mientras el bus siga en el tramo confirmado (prefiere a un recorrido F10/F13 por calles compartidas)
+        for (const [ppu, b] of Object.entries(buses)) {
+          const a = apoyo.actual(ppu);
+          if (a) b.ultimaRuta = { ruta: a.ruta, sentido: a.sentido, hasta: Timestamp.now() };
+        }
+        await autoPieAndinoRuta(db, detectados, { ahora: new Date(ahoraMs), estado: estadoPieAndino }); // reintenta también las pendientes (sin lecturas si no hay)
+      } catch (e) {
+        if (!apoyoAvisado) console.warn('F09/F12: falló el seguimiento:', e.message);
+        apoyoAvisado = true;
+      }
       await bitacora.registrar(buses, ahoraMs); // nunca lanza
       serie.registrar(buses, ahoraMs);
       await serie.guardar(ahoraMs); // nunca lanza
