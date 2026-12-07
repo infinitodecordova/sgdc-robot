@@ -11,7 +11,7 @@
 // No pisa nada: solo pone OT si el bus no tiene condición (PT/AV/FS/OT quedan como están) y si nadie la cambió a mano
 // después de esa salida (`otSanCarlos` = salida por la que el robot ya lo puso: aunque lo quiten, no repite tras reiniciar). Volver lo saca "Quitar OT al cargar" (auto_ot.mjs), el admin o, desde el 07-12, "Quitar OT al volver a CH"
 // (`config/autoOT.alVolver`, encendido salvo `false`): salida real 1040-R/1043-R (F10/F13) posterior a la marca de la OT (planillon_sync) o
-// >= 30 min seguidos en el terminal CH desde después de la marca (GPS, digicar_sync). Solo OT con lugar San Carlos / Pie Andino.
+// >= 5 min seguidos (hasta 60) en el terminal CH desde después de la marca (GPS, digicar_sync). Solo OT con lugar San Carlos / Pie Andino.
 // El taller gana: un bus del reporte de taller con esa OT pasa a PT (auto_correccion.mjs). El log no lleva nombres.
 
 import { condicionDe, otDelRobot } from './auto_correccion.mjs';
@@ -32,10 +32,10 @@ export const DESTINOS = {
     nombre: 'Robot Pie Andino', log: 'Auto Pie Andino', idGps: 'pa_gps',
   },
 };
-const VOLVER_GPS_MS = 30 * MIN; // permanencia mínima en el terminal CH para dar por vuelto al bus
+const VOLVER_GPS_MS = 5 * MIN; // permanencia mínima en el terminal CH para dar por vuelto al bus
 const VOLVER_GPS_MAX_MS = 60 * MIN; // y solo se mira la estadía mientras lleve menos que esto: cada una se lee a lo más una vez
 const VOLVER_SALIDA_MAX_MS = 60 * MIN; // una salida F10/F13 de hace más de 1 h ya no se mira
-// Estimación de lecturas extra por "volver a CH": ~1 por salida F10/F13 nueva (~100/día) + ~1 por estadía de 30 min nueva
+// Estimación de lecturas extra por "volver a CH": ~1 por salida F10/F13 nueva (~100/día) + ~1 por estadía nueva
 // en CH (~150/día) + config/autoOT (máx. 144/día) = unas 400/día como techo; el robot no relee estadías viejas al reiniciar.
 const SC = DESTINOS.sanCarlos;
 const PA = DESTINOS.pieAndino;
@@ -273,7 +273,7 @@ export function candidatosVolverSalida(salidas, { ahora = new Date(), dia = diaC
   return r;
 }
 
-/// Buses con 30 a 60 min seguidos en el terminal CH (`aqui` 'Terminal' de digicar_sync) aún no procesados. [{ ppu, desdeMs, id }].
+/// Buses con 5 a 60 min seguidos en el terminal CH (`aqui` 'Terminal' de digicar_sync) aún no procesados. [{ ppu, desdeMs, id }].
 export function candidatosVolverGps(buses, { ahoraMs = Date.now(), procesados = new Set() } = {}) {
   const r = [];
   for (const [p, b] of Object.entries(buses ?? {})) {
@@ -357,11 +357,11 @@ export async function autoQuitarOTSalida(db, salidas, { ahora = new Date(), dia 
   return procesarVuelta(db, cands, ahora, estado);
 }
 
-/// Quita la OT San Carlos / Pie Andino a los buses >= 30 min seguidos en el terminal CH (GPS de digiCAR). Usar un `estado` propio.
+/// Quita la OT San Carlos / Pie Andino a los buses >= 5 min seguidos en el terminal CH (GPS de digiCAR). Usar un `estado` propio.
 export async function autoQuitarOTGps(db, buses, { ahora = new Date(), estado = nuevoEstado() } = {}) {
   const cands = candidatosVolverGps(buses, { ahoraMs: ahora.getTime(), procesados: estado.procesados }).map((c) => ({
     ppu: c.ppu, eventoMs: c.desdeMs, id: c.id,
-    motivo: 'volvió a CH (GPS 30 min)', log: `GPS CH desde ${horaChile(c.desdeMs)}`,
+    motivo: 'volvió a CH (GPS)', log: `GPS CH desde ${horaChile(c.desdeMs)}`,
   }));
   return procesarVuelta(db, cands, ahora, estado);
 }
