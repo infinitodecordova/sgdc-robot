@@ -23,7 +23,7 @@ import { SerieDigicar } from './digicar_serie.mjs';
 import { leerFlota } from './flota_ppus.mjs';
 import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelDia } from './digicar_fallas.mjs';
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
-import { autoPieAndinoGps, autoPieAndinoRuta, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
+import { autoPieAndinoGps, autoPieAndinoRuta, autoQuitarOTGps, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
 import { calcularTramos, crearSeguimiento } from './ruta_apoyo.mjs';
 import {
   CLAVES_SERIE, CLAVES_ATRIBUTO, leerExtra, ubicarEnTerminal, aprenderGeocerca, kmRutas, campoBateria, saludDeBus, SeguimientoSalud,
@@ -675,6 +675,7 @@ export async function correrDigicarEnVivo({
   // Vueltas (digicar/vueltas): 1 lectura por corrida; se escribe al cerrar vueltas (agrupado, máx. 1 cada 5 min).
   const vueltas = await iniciarVueltas(db);
   const estadoSanCarlos = nuevoEstadoSanCarlos(); // OT San Carlos por GPS: qué llegadas ya se procesaron
+  const estadoVuelta = nuevoEstadoSanCarlos(); // quitar OT al volver a CH (>= 30 min en el terminal)
   const estadoPieAndino = nuevoEstadoSanCarlos(); // OT Pie Andino (GPS y F09/F12): qué llegadas y tramos ya se procesaron
   // Salud de la batería y pastillas (digicar/salud): 1 lectura por corrida; se escribe como mucho 1 vez por hora.
   const salud = await iniciarSalud(db);
@@ -747,6 +748,7 @@ export async function correrDigicarEnVivo({
       await autoSanCarlosGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoSanCarlos });
       // OT Pie Andino: >= 10 min en el lugar, o F09/F12 por >= 1 km seguido en tramos exclusivos; nunca lanza
       await autoPieAndinoGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoPieAndino });
+      await autoQuitarOTGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoVuelta }); // >= 30 min en CH con OT San Carlos/Pie Andino; nunca lanza
       try {
         const detectados = apoyo.registrar(buses, ahoraMs);
         // ultimaRuta F09/F12 mientras el bus siga en el tramo confirmado (prefiere a un recorrido F10/F13 por calles compartidas)

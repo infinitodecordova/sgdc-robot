@@ -9,7 +9,7 @@ import { docsSemaforo } from './semaforo_vivo.mjs';
 const TOLERANCIA = 2; // puntos de %
 
 export const ETIQUETAS = {
-  pctInicial: '% INICIAL', pctFinal: '% FINAL', coordenada: 'COORDENADA', jornada: 'JORNADA', condicion: 'CONDICIÓN',
+  pctInicial: '% INICIAL', pctFinal: '% FINAL', coordenada: 'COORDENADA', jornada: 'JORNADA', condicion: 'CONDICIÓN', lugar: 'LUGAR',
 };
 
 /// Condición del bus (PT taller, AV vidrio, FS, OT otro terminal), aparte de la carga. Lee también los datos de
@@ -439,9 +439,21 @@ export function condicionPorTaller(cambios, fecha) {
   return cambios.condicion.despues === 'PT' ? { uid: 'robot', nombre: 'Robot Taller', fecha } : null;
 }
 
-export function cambiosTaller(b, enTaller) {
+/// OT automática del robot (San Carlos / Pie Andino): la puso el robot (`condicionPor.uid` 'robot', o sin `condicionPor` pero con
+/// `otSanCarlos`/`otPieAndino`). Una OT puesta por una persona nunca la toca un robot de "volver" ni el taller.
+export function otDelRobot(b) {
+  if (!b || condicionDe(b) !== 'OT' || !['San Carlos', 'Pie Andino'].includes(b.lugar)) return false;
+  const uid = b.condicionPor?.uid;
+  return uid ? uid === 'robot' : !!(b.otSanCarlos || b.otPieAndino);
+}
+
+export function cambiosTaller(b, enTaller, { otGana = true } = {}) {
   const c = condicionDe(b);
   if (enTaller && !c) return { condicion: { antes: b.condicion ?? null, despues: 'PT' } };
+  // El taller gana a la OT automática del robot (07-12): un bus en taller con OT San Carlos / Pie Andino pasa a PT y pierde el lugar.
+  if (otGana && enTaller && otDelRobot(b)) {
+    return { condicion: { antes: 'OT', despues: 'PT' }, lugar: { antes: b.lugar, despues: null } };
+  }
   if (!enTaller && c === 'PT') {
     if (ptDePersona(b)) return {}; // lo puso una persona: lo quita una persona
     return {
@@ -497,36 +509,51 @@ export async function autoCorregirTaller(db, { leerBuses = null } = {}) {
 
   const { FieldValue } = await import('firebase-admin/firestore');
   const buses = { docs: await docsSemaforo(db, leerBuses) };
-  const batch = db.batch();
   const resumen = [];
+  let fallas = 0;
   for (const d of buses.docs) {
-    const b = d.data();
-    const ppu = String(b.ppu ?? d.id).toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const cambios = cambiosTaller(b, enTaller.has(ppu));
-    if (!Object.keys(cambios).length) continue;
-    const por = condicionPorTaller(cambios, FieldValue.serverTimestamp());
-    batch.update(d.ref, {
-      ...Object.fromEntries(Object.entries(cambios).map(([k, v]) => [k, v.despues])),
-      ...(por !== undefined ? { condicionPor: por } : {}),
-      actualizado: FieldValue.serverTimestamp(),
-      actualizadoPor: 'robot',
-      actualizadoPorNombre: 'Robot Taller',
-    });
-    batch.set(d.ref.collection('historial').doc(), {
-      fecha: FieldValue.serverTimestamp(), usuario: 'robot', nombre: 'Robot Taller', cambios,
-    });
-    const detalle = Object.entries(cambios).map(([k, v]) => `${ETIQUETAS[k] ?? k}: ${fmt(v.antes)} → ${fmt(v.despues)}`).join(' · ');
-    batch.set(db.collection('actividad').doc(), {
-      fecha: FieldValue.serverTimestamp(), uid: 'robot', nombre: 'Robot Taller', tipo: 'Corrigió con taller', detalle, ppu,
-    });
-    resumen.push(`${ppu}: ${detalle}`);
+    const ppu = String(d.data().ppu ?? d.id).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!Object.keys(cambiosTaller(d.data(), enTaller.has(ppu))).length) continue;
+    // Una transacción por bus que cambia: relee el bus y recalcula, así no se pisa a una persona que lo tocó después de
+    // la lectura, y una falla de un bus no corta a los demás.
+    try {
+      const detalle = await db.runTransaction(async (tx) => {
+        const b = (await tx.get(d.ref)).data();
+        const cambios = b ? cambiosTaller(b, enTaller.has(ppu)) : {};
+        if (!Object.keys(cambios).length) return null;
+        const por = condicionPorTaller(cambios, FieldValue.serverTimestamp());
+        tx.update(d.ref, {
+          ...Object.fromEntries(Object.entries(cambios).map(([k, v]) => [k, v.despues])),
+          ...(por !== undefined ? { condicionPor: por } : {}),
+          ...(cambios.lugar && cambios.condicion?.antes === 'OT' ? { condicionQuitada: FieldValue.serverTimestamp() } : {}),
+          actualizado: FieldValue.serverTimestamp(),
+          actualizadoPor: 'robot',
+          actualizadoPorNombre: 'Robot Taller',
+        });
+        tx.set(d.ref.collection('historial').doc(), {
+          fecha: FieldValue.serverTimestamp(), usuario: 'robot', nombre: 'Robot Taller', cambios,
+        });
+        const det = Object.entries(cambios).map(([k, v]) => `${ETIQUETAS[k] ?? k}: ${fmt(v.antes)} → ${fmt(v.despues)}`).join(' · ');
+        tx.set(db.collection('actividad').doc(), {
+          fecha: FieldValue.serverTimestamp(), uid: 'robot', nombre: 'Robot Taller', tipo: 'Corrigió con taller', detalle: det, ppu,
+        });
+        return det;
+      });
+      if (detalle) resumen.push(`${ppu}: ${detalle}`);
+    } catch (e) {
+      fallas++;
+      console.warn(`Corrección automática del taller: ${ppu} falló (${String(e.message).slice(0, 120)}), se reintenta en la próxima pasada.`);
+    }
   }
   if (!resumen.length) {
-    console.log('Corrección automática del taller: nada que corregir.');
+    console.log(fallas ? `Corrección automática del taller: nada corregido (${fallas} fallas).` : 'Corrección automática del taller: nada que corregir.');
     return;
   }
-  batch.set(db.doc('config/autoTaller'), { ultima: FieldValue.serverTimestamp(), ultimaCantidad: resumen.length }, { merge: true });
-  await batch.commit();
+  try {
+    await db.doc('config/autoTaller').set({ ultima: FieldValue.serverTimestamp(), ultimaCantidad: resumen.length }, { merge: true });
+  } catch (e) {
+    console.warn('Corrección automática del taller: no se pudo anotar la última pasada:', String(e.message).slice(0, 120));
+  }
   console.log(`Corrección automática del taller: ${resumen.length} buses corregidos.`);
   for (const r of resumen) console.log('  ', r);
 }

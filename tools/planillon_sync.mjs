@@ -28,7 +28,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { leerFlota } from './flota_ppus.mjs';
-import { autoSanCarlos, nuevoEstado } from './auto_san_carlos.mjs';
+import { autoQuitarOTSalida, autoSanCarlos, nuevoEstado } from './auto_san_carlos.mjs';
 import readline from 'node:readline';
 import {
   CAMPO_SERVICIOS, SERVICIOS_I, SERVICIOS_R, SesionIcr, bloqueDeAhora, diaChile, esErrorDeRed, fechaIcr, minutoChile,
@@ -312,6 +312,7 @@ export async function correrPlanillon({
   let lecturasDigicar = 0;
   let notas = []; // lo que pasó en la pasada, para el log
   const estadoSanCarlos = nuevoEstado(); // OT San Carlos al salir en 114/104: qué salidas ya se procesaron
+  const estadoVuelta = nuevoEstado(); // quitar OT al salir en F10/F13 (volvió a CH)
   const sesion = new SesionIcr(usuario, claveIcr);
 
   /// Lee los bloques que tocan y actualiza `salidas`. Devuelve el bloque actual (o null).
@@ -427,6 +428,9 @@ export async function correrPlanillon({
     if (ok && escribe) {
       const n114 = await autoSanCarlos(db, salidas, { dia, estado: estadoSanCarlos });
       if (n114) notas.push(`OT San Carlos a ${n114} bus${n114 === 1 ? '' : 'es'}`);
+      // Salió en F10/F13 (1040-R/1043-R) con la OT San Carlos/Pie Andino puesta antes → volvió: se quita (config/autoOT.alVolver)
+      const nVuelta = await autoQuitarOTSalida(db, salidas, { dia, estado: estadoVuelta });
+      if (nVuelta) notas.push(`sin OT a ${nVuelta} bus${nVuelta === 1 ? '' : 'es'} (volvieron a CH)`);
     }
     const buses = armarBuses(salidas);
     const firma = JSON.stringify(ordenado({ ok, error, buses }));

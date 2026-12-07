@@ -9,9 +9,12 @@
 //    (campo propio `otPieAndino`, interruptor `config/autoOT.pieAndino`): GPS >= 10 min en el lugar fijo "Pie Andino", o ruta
 //    F09/F12 reconocida por >= 1 km seguido en tramos exclusivos (ruta_apoyo.mjs, la llama digicar_sync).
 // No pisa nada: solo pone OT si el bus no tiene condición (PT/AV/FS/OT quedan como están) y si nadie la cambió a mano
-// después de esa salida (`otSanCarlos` = salida por la que el robot ya lo puso: aunque lo quiten, no repite tras reiniciar). Volver lo saca "Quitar OT al cargar" (auto_ot.mjs) o el admin. El log no lleva nombres.
+// después de esa salida (`otSanCarlos` = salida por la que el robot ya lo puso: aunque lo quiten, no repite tras reiniciar). Volver lo saca "Quitar OT al cargar" (auto_ot.mjs), el admin o, desde el 07-12, "Quitar OT al volver a CH"
+// (`config/autoOT.alVolver`, encendido salvo `false`): salida real 1040-R/1043-R (F10/F13) posterior a la marca de la OT (planillon_sync) o
+// >= 30 min seguidos en el terminal CH desde después de la marca (GPS, digicar_sync). Solo OT con lugar San Carlos / Pie Andino.
+// El taller gana: un bus del reporte de taller con esa OT pasa a PT (auto_correccion.mjs). El log no lleva nombres.
 
-import { condicionDe } from './auto_correccion.mjs';
+import { condicionDe, otDelRobot } from './auto_correccion.mjs';
 import { diaChile, minutoChile } from './planillon_icr.mjs';
 
 const MIN = 60000;
@@ -29,6 +32,11 @@ export const DESTINOS = {
     nombre: 'Robot Pie Andino', log: 'Auto Pie Andino', idGps: 'pa_gps',
   },
 };
+const VOLVER_GPS_MS = 30 * MIN; // permanencia mínima en el terminal CH para dar por vuelto al bus
+const VOLVER_GPS_MAX_MS = 60 * MIN; // y solo se mira la estadía mientras lleve menos que esto: cada una se lee a lo más una vez
+const VOLVER_SALIDA_MAX_MS = 60 * MIN; // una salida F10/F13 de hace más de 1 h ya no se mira
+// Estimación de lecturas extra por "volver a CH": ~1 por salida F10/F13 nueva (~100/día) + ~1 por estadía de 30 min nueva
+// en CH (~150/día) + config/autoOT (máx. 144/día) = unas 400/día como techo; el robot no relee estadías viejas al reiniciar.
 const SC = DESTINOS.sanCarlos;
 const PA = DESTINOS.pieAndino;
 export const LUGAR = SC.lugar;
@@ -227,4 +235,133 @@ export async function autoPieAndinoRuta(db, detecciones, { ahora = new Date(), e
   const n = await procesar(db, [...estado.pendientes.values()], ahora, estado, PA);
   for (const id of [...estado.pendientes.keys()]) if (estado.procesados.has(id)) estado.pendientes.delete(id);
   return n;
+}
+
+// ------------------------------------------------------------ Quitar la OT al volver a CH (07-12)
+
+/// ¿Es una OT que puso este robot en San Carlos / Pie Andino? Nunca PT/AV/FS, OT con otro lugar ni OT puesta por una persona.
+export const esOTAutomatica = otDelRobot;
+
+/// Desde cuándo vale la OT: su marca (`condicionPor.fecha`); sin ella, el campo anti-repetición del robot. null = no se sabe.
+function marcaDeOT(b) {
+  const m = ms(b.condicionPor?.fecha);
+  if (m != null) return m;
+  return Math.max(b.otSanCarlos ?? 0, b.otPieAndino ?? 0) || null;
+}
+
+/// ¿Se le quita la OT por un hecho (salida real o llegada a CH) que ocurrió en `eventoMs`? Debe ser posterior a la marca.
+export function debeQuitarOT(bus, eventoMs) {
+  if (!esOTAutomatica(bus)) return false;
+  const marca = marcaDeOT(bus);
+  return marca != null && eventoMs != null && eventoMs > marca;
+}
+
+/// Salidas 1040-R / 1043-R (F10/F13, y -FTS) con hora real, de la última hora y aún no procesadas: el bus salió de CH.
+/// Cuentan también las que el ICR sacó ya cumplidas (`fuera`) si tienen hora real. [{ ppu, servicio, real, realMs, id, ruta }].
+export function candidatosVolverSalida(salidas, { ahora = new Date(), dia = diaChile(ahora), procesados = new Set() } = {}) {
+  const r = [];
+  for (const s of Object.values(salidas ?? {})) {
+    if (!/^10(40|43)-R(-|$)/.test(String(s.servicio)) || !s.real || !s.ppu) continue;
+    const ppu = ppuLimpia(s.ppu);
+    if (!ppuValida(ppu)) continue;
+    const id = `${ppu}_v_${s.real}`;
+    if (procesados.has(id)) continue;
+    const realMs = s.realMs ?? msDeHoraChile(dia, s.real);
+    if (realMs == null || ahora.getTime() - realMs > VOLVER_SALIDA_MAX_MS || realMs > ahora.getTime() + 5 * MIN) continue;
+    r.push({ ppu, servicio: s.servicio, real: s.real, realMs, id, ruta: String(s.servicio).startsWith('1043') ? 'F13' : 'F10' });
+  }
+  return r;
+}
+
+/// Buses con 30 a 60 min seguidos en el terminal CH (`aqui` 'Terminal' de digicar_sync) aún no procesados. [{ ppu, desdeMs, id }].
+export function candidatosVolverGps(buses, { ahoraMs = Date.now(), procesados = new Set() } = {}) {
+  const r = [];
+  for (const [p, b] of Object.entries(buses ?? {})) {
+    if (b?.aqui !== 'Terminal') continue;
+    const desdeMs = ms(b.aquiDesde);
+    if (desdeMs == null || ahoraMs - desdeMs < VOLVER_GPS_MS || ahoraMs - desdeMs > VOLVER_GPS_MAX_MS) continue;
+    const ppu = ppuLimpia(p);
+    if (!ppuValida(ppu)) continue;
+    const id = `${ppu}_vgps_${desdeMs}`;
+    if (procesados.has(id)) continue;
+    r.push({ ppu, desdeMs, id });
+  }
+  return r;
+}
+
+/// Quita la OT (transacción, releyendo el bus). `eventoMs` = salida o llegada a CH; `motivo` va a la actividad.
+/// Devuelve true si la quitó (false: no es OT automática, o el hecho es anterior a la marca, o alguien la cambió).
+export async function quitarOTAlVolver(db, ppu, eventoMs, motivo) {
+  const { FieldValue } = await import('firebase-admin/firestore');
+  const ref = db.doc(`semaforoch/${ppu}`);
+  return db.runTransaction(async (tx) => {
+    const actual = (await tx.get(ref)).data();
+    if (!actual || !debeQuitarOT(actual, eventoMs)) return false;
+    const lugar = actual.lugar;
+    tx.update(ref, {
+      condicion: null,
+      lugar: null,
+      condicionPor: null,
+      condicionQuitada: FieldValue.serverTimestamp(), // el robot de OT no la repone por una salida/ruta anterior
+      actualizado: FieldValue.serverTimestamp(),
+      actualizadoPor: 'robot',
+      actualizadoPorNombre: 'Robot OT',
+    });
+    tx.set(ref.collection('historial').doc(), {
+      fecha: FieldValue.serverTimestamp(), usuario: 'robot', nombre: 'Robot OT',
+      cambios: { condicion: { antes: actual.condicion ?? 'OT', despues: null }, lugar: { antes: lugar, despues: null } },
+    });
+    tx.set(db.collection('actividad').doc(), {
+      fecha: FieldValue.serverTimestamp(), uid: 'robot', nombre: 'Robot OT', tipo: 'Quitó OT',
+      detalle: `Robot: Quitó OT ${lugar} (${motivo})`, ppu,
+    });
+    return true;
+  });
+}
+
+/// Procesa candidatos `[{ ppu, eventoMs, id, motivo }]` con el interruptor `alVolver`. Devuelve cuántos quitó. Nunca lanza.
+async function procesarVuelta(db, cands, ahora, estado) {
+  try {
+    if (!cands.length) return 0;
+    if (!(await interruptorActivo(db, ahora, estado, { interruptor: 'alVolver' }))) {
+      for (const c of cands) estado.procesados.add(c.id); // apagado: al encenderlo no se aplican eventos viejos
+      return 0;
+    }
+    let n = 0;
+    for (const c of cands) {
+      try {
+        const quito = await quitarOTAlVolver(db, c.ppu, c.eventoMs, c.motivo);
+        estado.procesados.add(c.id); // decidido: no se vuelve a leer
+        if (quito) {
+          n++;
+          console.log(`Auto OT al volver: ${c.ppu} → sin OT (${c.log})`);
+        }
+      } catch (e) {
+        console.warn(`Auto OT al volver: ${c.ppu} falló (${String(e.message).slice(0, 120)}), reintento en la próxima pasada.`);
+      }
+    }
+    return n;
+  } catch (e) {
+    console.warn(`Auto OT al volver: falló (${String(e.message).slice(0, 120)}).`);
+    return 0;
+  }
+}
+
+/// Quita la OT San Carlos / Pie Andino a los buses con salida real en F10/F13 (planillón). Usar un `estado` propio.
+/// Lecturas: config/autoOT (máx. 1 cada 10 min, solo con candidatos) y el semáforo de cada salida nueva.
+export async function autoQuitarOTSalida(db, salidas, { ahora = new Date(), dia = diaChile(ahora), estado = nuevoEstado() } = {}) {
+  const cands = candidatosVolverSalida(salidas, { ahora, dia, procesados: estado.procesados }).map((c) => ({
+    ppu: c.ppu, eventoMs: c.realMs, id: c.id,
+    motivo: `volvió a ${c.ruta}, salida ${c.real}`, log: `salida ${c.ruta} ${c.real}`,
+  }));
+  return procesarVuelta(db, cands, ahora, estado);
+}
+
+/// Quita la OT San Carlos / Pie Andino a los buses >= 30 min seguidos en el terminal CH (GPS de digiCAR). Usar un `estado` propio.
+export async function autoQuitarOTGps(db, buses, { ahora = new Date(), estado = nuevoEstado() } = {}) {
+  const cands = candidatosVolverGps(buses, { ahoraMs: ahora.getTime(), procesados: estado.procesados }).map((c) => ({
+    ppu: c.ppu, eventoMs: c.desdeMs, id: c.id,
+    motivo: 'volvió a CH (GPS 30 min)', log: `GPS CH desde ${horaChile(c.desdeMs)}`,
+  }));
+  return procesarVuelta(db, cands, ahora, estado);
 }

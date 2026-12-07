@@ -108,7 +108,7 @@ export function debeResolverCierre(aviso, { soloCargadores, problemas, tallerAlD
 /// Patentes de la foto cuya condición PT cambiaría con el reporte de taller (misma lógica que `cambiosTaller`).
 export function busesTallerPorRevisar(buses, enTaller) {
   const norma = (p) => String(p ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-  return (buses ?? []).filter((b) => Object.keys(cambiosTaller(b, enTaller.has(norma(b.ppu ?? b.id)))).length)
+  return (buses ?? []).filter((b) => Object.keys(cambiosTaller(b, enTaller.has(norma(b.ppu ?? b.id)), { otGana: false })).length)
     .map((b) => norma(b.ppu ?? b.id));
 }
 
