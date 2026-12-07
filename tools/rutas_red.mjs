@@ -10,7 +10,8 @@ export const RUTAS_APOYO = ['F09', 'F12'];
 const RUTAS = ['F10', 'F13', '114', '104', ...RUTAS_APOYO];
 const url = (r) => `https://www.red.cl/restservice_v2/rest/conocerecorrido?codsint=${r}`;
 const DIA = 24 * 3600 * 1000;
-const MAX_DIST_RUTA = 120; // metros: más lejos que esto del trazado = no va en ese recorrido
+const MAX_DIST_RUTA = 90; // metros: más lejos que esto del trazado = no va en ese recorrido
+const DIST_PROPIO = 60; // metros: a menos que esto de UNA sola ruta (y las demás a > MAX_DIST_RUTA) = tramo propio, confirma la ruta
 const MIN_AVANCE = 40; // metros que tiene que avanzar entre pasadas para saber el sentido
 
 export function metros(a, b) {
@@ -119,8 +120,12 @@ export function proyectar(t, p) {
 
 /**
  * En qué recorrido y sentido va el bus, comparando con su posición anterior.
- * Devuelve { ruta, sentido: 'ida'|'regreso', faltaKm, totalKm } o null si no va por F10/F13/114/104.
+ * Devuelve { ruta, sentido: 'ida'|'regreso', faltaKm, totalKm, confirmado } o null si no va por F10/F13/114/104.
  *   ida = de Juanita hacia Camilo Henríquez (vuelve al terminal); regreso = hacia Juanita.
+ * Tramos compartidos (07-12): F10/F13 y 114/104 comparten calles, ahí la cercanía no decide. Con la ruta previa entre las
+ * candidatas (a <= 90 m) se queda con ella; solo cambia de ruta cuando la previa ya no es candidata. `confirmado` = true si
+ * es la única ruta a <= 90 m y está a < 60 m (tramo propio). Sin previa en tramo compartido devuelve la más cercana con
+ * `confirmado: false` (quien guarda `ultimaRuta` no la usa si ya tenía una).
  */
 export function ubicarEnRuta(rutas, actual, antes, previo) {
   if (!rutas || actual?.lat == null || actual?.lng == null) return null;
@@ -137,21 +142,27 @@ export function ubicarEnRuta(rutas, actual, antes, previo) {
     }
   }
   if (!cand.length) return null;
-  // 1) El que avanza hacia adelante; 2) si está detenido, el mismo de la pasada anterior; 3) el más cercano.
-  const avanzando = cand.filter((c) => c.avance != null && c.avance >= MIN_AVANCE);
+  const rutasCand = new Set(cand.map((c) => c.ruta));
+  const cercana = [...cand].sort((a, b) => a.dist - b.dist)[0];
+  // 1) La ruta previa si sigue entre las candidatas; 2) si no, la más cercana.
+  const rutaElegida = previo?.ruta && rutasCand.has(previo.ruta) ? previo.ruta : cercana.ruta;
+  const confirmado = rutasCand.size === 1 && cercana.dist < DIST_PROPIO;
+  const deRuta = cand.filter((c) => c.ruta === rutaElegida);
+  // Sentido: el que avanza hacia adelante; si está detenido, el mismo de la pasada anterior; si no, el más cercano.
+  const avanzando = deRuta.filter((c) => c.avance != null && c.avance >= MIN_AVANCE);
   let elegido;
   if (avanzando.length) {
-    elegido = avanzando.find((c) => c.ruta === previo?.ruta) ?? avanzando.sort((a, b) => a.dist - b.dist)[0];
+    elegido = avanzando.find((c) => c.sentido === previo?.sentido) ?? avanzando.sort((a, b) => a.dist - b.dist)[0];
   } else {
-    elegido = cand.find((c) => c.ruta === previo?.ruta && c.sentido === previo?.sentido) ??
-      cand.sort((a, b) => a.dist - b.dist)[0];
     // Sin movimiento ni historia no se sabe el sentido: mejor no decir nada.
-    if (!previo && !avanzando.length) return null;
+    if (!previo) return null;
+    elegido = deRuta.find((c) => c.sentido === previo?.sentido) ?? deRuta.sort((a, b) => a.dist - b.dist)[0];
   }
   return {
     ruta: elegido.ruta,
     sentido: elegido.sentido,
     faltaKm: Math.round((elegido.total - elegido.km) * 10) / 10,
     totalKm: Math.round(elegido.total * 10) / 10,
+    confirmado,
   };
 }

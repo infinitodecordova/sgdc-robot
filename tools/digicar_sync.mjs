@@ -25,6 +25,7 @@ import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelD
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
 import { autoPieAndinoGps, autoPieAndinoRuta, autoQuitarOTGps, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
 import { calcularTramos, crearSeguimiento } from './ruta_apoyo.mjs';
+import { crearLectorPlanillon, rutaFinal, ultimaSalida } from './ruta_planillon.mjs';
 import {
   CLAVES_SERIE, CLAVES_ATRIBUTO, leerExtra, ubicarEnTerminal, aprenderGeocerca, kmRutas, campoBateria, saludDeBus, SeguimientoSalud,
 } from './digicar_datos.mjs';
@@ -355,6 +356,15 @@ async function leerRutas(db, FieldValue) {
 /// o, en el loop, la lectura anterior en memoria). Devuelve { buses, terminal, viajes }.
 const avisosPegado = new Map(); // ppu → última vez que se avisó en el log (máx. 1 por hora)
 
+/// Ruta previa para ubicarEnRuta: el recorrido de la pasada anterior o, si no iba en ruta (terminal, lugar fijo), la última ruta
+/// F10/F13/114/104 de las últimas 12 h (la de F09/F12 no sirve: ubicarEnRuta no las decide por cercanía).
+function previoDeRuta(bus, ahoraMs) {
+  if (bus?.recorrido?.ruta) return bus.recorrido;
+  const u = bus?.ultimaRuta;
+  if (!u?.ruta || ['F09', 'F12'].includes(u.ruta) || !(u.hasta?.toMillis?.() > ahoraMs - 12 * 3600 * 1000)) return null;
+  return { ruta: u.ruta, sentido: u.sentido };
+}
+
 export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, { ahoraMs = Date.now(), log = console.log } = {}) {
   // Centro del terminal: se recalcula cuando hay hartos buses juntos; si no, se usa el guardado.
   let terminal = buscarTerminal(mios);
@@ -453,7 +463,7 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
       // En qué recorrido y sentido va, y cuántos km le faltan (solo en ruta: ni en el terminal ni en un lugar fijo).
       recorrido: noConfiable || enTerminal === true || (lugar && !lugar.cerca)
         ? null
-        : ubicarEnRuta(rutas, f, anterior.buses?.[f.ppu], anterior.buses?.[f.ppu]?.recorrido),
+        : ubicarEnRuta(rutas, f, anterior.buses?.[f.ppu], previoDeRuta(anterior.buses?.[f.ppu], ahoraMs)),
       lugar: lugar?.nombre ?? null,
       lugarTipo: lugar?.tipo ?? null,
       lugarCerca: lugar?.cerca ?? false,
@@ -467,15 +477,12 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
       })(),
     };
   }
-  // Última ruta recorrida (F10/F13 y sentido), para la ruta automática del semáforo: el recorrido se borra al entrar
-  // al terminal, esta queda (12 h). `hasta` = última vez que se lo vio en esa ruta. No cuenta para decidir si se
+  // Última ruta recorrida (F10/F13/114/104 y sentido), para la ruta automática del semáforo: el recorrido se borra al entrar
+  // al terminal, esta queda (12 h). `hasta` = última vez que se lo vio en esa ruta. Una lectura no confirmada (tramo compartido)
+  // no cambia la que ya había (07-12). El planillón y F09/F12 la corrigen después (aplicarRutas). No cuenta para decidir si se
   // escribe: se guarda junto con lo demás.
   for (const [ppu, b] of Object.entries(buses)) {
-    const r = b.recorrido;
-    const ant = anterior.buses?.[ppu]?.ultimaRuta;
-    b.ultimaRuta = r?.ruta
-      ? { ruta: r.ruta, sentido: r.sentido ?? null, hasta: Timestamp.now() }
-      : ant?.hasta?.toMillis?.() > Date.now() - 12 * 3600 * 1000 ? ant : null;
+    b.ultimaRuta = rutaFinal({ recorrido: b.recorrido, anterior: anterior.buses?.[ppu]?.ultimaRuta, ahoraMs, hasta: () => Timestamp.now() });
   }
   return { buses, terminal, viajes, geocercaTerminal };
 }
@@ -644,12 +651,13 @@ export async function correrDigicarEnVivo({
   let apoyo = crearSeguimiento([]);
   try {
     const tramosApoyo = calcularTramos(rutas);
-    apoyo = crearSeguimiento(tramosApoyo);
+    apoyo = crearSeguimiento(tramosApoyo, rutas);
     console.log(`F09/F12: ${tramosApoyo.length} tramos exclusivos (>= 1 km).`);
   } catch (e) {
     console.warn('F09/F12: no se pudieron calcular los tramos exclusivos:', e.message);
   }
   let apoyoAvisado = false;
+  const leerPlanillon = crearLectorPlanillon(db); // planillon/hoy con caché de 10 min (ruta por planillón)
 
   let firmaImpEscrita = firmaImportante(guardado.buses);
   let firmaMenEscrita = firmaMenor(guardado.buses);
@@ -739,10 +747,26 @@ export async function correrDigicarEnVivo({
       }
 
       const previos = Date.now() - pasadaAnteriorMs <= 15 * 60 * 1000 ? anterior.buses : {};
+      const antesBuses = anterior.buses; // para la ruta final: lo guardado antes de esta pasada
       const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
       anterior = { buses, terminal, viajes, geocercaTerminal };
       const ahoraMs = Date.now();
       pasadaAnteriorMs = ahoraMs;
+      // F09/F12 (>= 1 km exclusivos) y planillón con salida real <= 3 h corrigen la ruta (ruta_planillon.mjs); antes de las vueltas.
+      let detectados = [];
+      try {
+        detectados = apoyo.registrar(buses, ahoraMs);
+        const planillon = await leerPlanillon(ahoraMs); // caché de 10 min, nunca lanza
+        for (const [ppu, b] of Object.entries(buses)) {
+          b.ultimaRuta = rutaFinal({
+            recorrido: b.recorrido, anterior: antesBuses?.[ppu]?.ultimaRuta, salida: ultimaSalida(planillon, ppu, ahoraMs),
+            apoyo: apoyo.actual(ppu), ahoraMs, hasta: () => Timestamp.now(),
+          });
+        }
+      } catch (e) {
+        if (!apoyoAvisado) console.warn('F09/F12 / planillón: falló el seguimiento de ruta:', e.message);
+        apoyoAvisado = true;
+      }
       await pasadaVueltas({ db, vueltas, buses, previos, ahoraMs, FieldValue }); // nunca lanza
       // OT San Carlos si lleva >= 10 min en el Terminal San Carlos; sin lecturas si no hay candidato; nunca lanza
       await autoSanCarlosGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoSanCarlos });
@@ -750,16 +774,9 @@ export async function correrDigicarEnVivo({
       await autoPieAndinoGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoPieAndino });
       await autoQuitarOTGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoVuelta }); // >= 30 min en CH con OT San Carlos/Pie Andino; nunca lanza
       try {
-        const detectados = apoyo.registrar(buses, ahoraMs);
-        // ultimaRuta F09/F12 mientras el bus siga en el tramo confirmado (prefiere a un recorrido F10/F13 por calles compartidas)
-        for (const [ppu, b] of Object.entries(buses)) {
-          const a = apoyo.actual(ppu);
-          if (a) b.ultimaRuta = { ruta: a.ruta, sentido: a.sentido, hasta: Timestamp.now() };
-        }
         await autoPieAndinoRuta(db, detectados, { ahora: new Date(ahoraMs), estado: estadoPieAndino }); // reintenta también las pendientes (sin lecturas si no hay)
       } catch (e) {
-        if (!apoyoAvisado) console.warn('F09/F12: falló el seguimiento:', e.message);
-        apoyoAvisado = true;
+        console.warn('F09/F12: falló la OT Pie Andino:', e.message);
       }
       await bitacora.registrar(buses, ahoraMs); // nunca lanza
       serie.registrar(buses, ahoraMs);

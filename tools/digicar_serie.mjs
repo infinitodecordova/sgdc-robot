@@ -3,14 +3,17 @@
 // necesita, así que el robot de digiCAR guarda una serie compacta por turno en `digicarSerie/<AAAAMMDD_AM|PM>`.
 //
 // Documento: { buses: { <PPU>: "<texto>" }, act: serverTimestamp }. Texto = puntos separados por ';', cada uno
-//   "<min>,<lat>,<lon>,<odo>,<enc>"   min = minutos desde epoch en base 36 (5 letras); lat/lon con 5 decimales (vacíos si la
-//   posición no es válida); odo = odómetro en km con 1 decimal (vacío si no hay); enc = 1/0/vacío (encendido).
-//   Ejemplo: "ioyb3,-33.56199,-70.55703,12345.6,1".
+//   "<min>,<lat>,<lon>,<odo>,<enc>[,<ruta>]"   min = minutos desde epoch en base 36 (5 letras); lat/lon con 5 decimales (vacíos si la
+//   posición no es válida); odo = odómetro en km con 1 decimal (vacío si no hay); enc = 1/0/vacío (encendido); ruta (07-12,
+//   opcional: los puntos viejos no la traen) = la ruta con que digiCAR etiquetó al bus ('F10','F13','114','104','F09','F12');
+//   sin ruta el campo no se escribe.
+//   Ejemplo: "ioyb3,-33.56199,-70.55703,12345.6,1,F10".
 // Un punto solo si el bus se movió > 25 m, el odómetro avanzó ≥ 0,1 km, cambió el encendido o pasaron 30 min desde el último
 // punto (latido); se mira a cada bus como máximo cada 3 min. Tope MAX_PUNTOS (300) por bus: se queda con los últimos.
 //
-// Tamaño: ~36 caracteres por punto. Bus quieto un turno de 12,5 h = 26 puntos (~1 KB); bus que anda todo el turno, 1 punto cada
-// 3 min = 250 puntos (~9 KB, nunca más de 300 = ~11 KB). Los 48 buses, peor caso ~520 KB (< 1 MiB); lo normal ~100 KB.
+// Tamaño: ~36 caracteres por punto, ~40 con ruta (+4 = ",F10"). Bus quieto un turno de 12,5 h = 26 puntos (~1 KB); bus que anda
+// todo el turno, 1 punto cada 3 min = 250 puntos (~10 KB, nunca más de 300 = ~12 KB). Los 48 buses, peor caso 48 × 12 KB = ~580 KB
+// (< 1 MiB); lo normal ~110 KB. Un cambio de ruta también cuenta como cambio (agrega a lo más unos pocos puntos por turno).
 //
 // Costo: 1 lectura por corrida del robot (continuar lo ya guardado a mitad de turno; un turno nuevo dentro de la corrida parte
 // vacío, sin leer) y 1 escritura cada 15 min como mucho (~4/h) + 1 al terminar, con `set merge` de los buses que cambiaron
@@ -29,6 +32,9 @@ export const MOVIO_M = 25;
 export const ODO_CAMBIO_KM = 0.1;
 export const TOLERANCIA_MS = 15 * MIN;
 
+/// Código corto de la ruta ('F10', '114'…) o null; sin comas ni ';' para no romper el texto.
+const rutaCorta = (r) => (typeof r === 'string' && /^[A-Za-z0-9]{2,4}$/.test(r) ? r : null);
+
 const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 
 /// Texto de un bus → puntos [{ t (ms), lat, lon, odo, enc }]. Tolerante: ignora puntos mal formados.
@@ -42,6 +48,7 @@ export function parsearSerie(texto) {
     pts.push({
       t: t * MIN, lat: num(c[1]), lon: num(c[2]), odo: num(c[3]),
       enc: c[4] === '1' ? true : c[4] === '0' ? false : null,
+      ruta: rutaCorta(c[5]),
     });
   }
   return pts;
@@ -55,6 +62,7 @@ export function serializarSerie(pts) {
     p.lon == null ? '' : p.lon.toFixed(5),
     p.odo == null ? '' : p.odo.toFixed(1),
     p.enc == null ? '' : p.enc ? '1' : '0',
+    ...(p.ruta ? [p.ruta] : []),
   ].join(',')).join(';');
 }
 
@@ -158,6 +166,7 @@ export class SerieDigicar {
       const p = {
         t: ahoraMs, lat: valida ? lat : null, lon: valida ? lon : null,
         odo: num(b.odometro), enc: typeof b.encendido === 'boolean' ? b.encendido : null,
+        ruta: rutaCorta(b.ultimaRuta?.ruta),
       };
       const u = s.pts.at(-1);
       let cambio = !u || ahoraMs - u.t >= LATIDO_MS;
@@ -166,6 +175,7 @@ export class SerieDigicar {
         else if (p.lat != null && u.lat == null) cambio = true;
         else if (p.odo != null && u.odo != null && Math.abs(p.odo - u.odo) >= ODO_CAMBIO_KM - 1e-9) cambio = true;
         else if (p.enc != null && p.enc !== u.enc) cambio = true;
+        else if ((p.ruta ?? null) !== (u.ruta ?? null)) cambio = true;
       }
       if (!cambio) continue;
       s.pts.push(p);

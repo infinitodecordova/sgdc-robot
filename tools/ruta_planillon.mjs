@@ -1,0 +1,87 @@
+// Ruta (`ultimaRuta`) de cada bus en digicar_sync: el planillón manda (07-12). La etiqueta por GPS saltaba entre F10/F13/104 en los
+// tramos compartidos; si el bus tiene una salida con hora real en `planillon/hoy` de las últimas 3 h, la ruta es ese servicio
+// (1040 = F10, 1043 = F13, 1014 = 114, 1004 = 104; -FTS no se toca: el GPS decide). Excepción: si el bus está confirmado F09/F12
+// (ruta_apoyo.mjs) después de esa salida, gana F09/F12. Sin salida del planillón vale el GPS, y una lectura no confirmada del GPS
+// (tramo compartido) no cambia la ruta que ya tenía.
+// Costo: 1 lectura de `planillon/hoy` por corrida y luego como máximo 1 cada 10 min (~144/día); si falla se sigue sin él.
+import { RUTAS_APOYO } from './rutas_red.mjs';
+import { msDeHoraChile } from './auto_san_carlos.mjs';
+
+const MIN = 60000;
+export const VENTANA_SALIDA_MS = 3 * 60 * MIN;
+export const CACHE_PLANILLON_MS = 10 * MIN;
+const VIGENCIA_ULTIMA_MS = 12 * 60 * MIN;
+
+const ms = (t) => (t?.toMillis ? t.toMillis() : t instanceof Date ? t.getTime() : typeof t === 'number' ? t : null);
+
+/// "1040-R" → F10, 1043 → F13, 1014 → 114, 1004 → 104; null con FTS o desconocido.
+export function rutaDeServicio(servicio) {
+  const s = String(servicio ?? '').toUpperCase();
+  if (!s || s.includes('FTS')) return null;
+  if (s.startsWith('1040')) return 'F10';
+  if (s.startsWith('1043')) return 'F13';
+  if (s.startsWith('1014')) return '114';
+  if (s.startsWith('1004')) return '104';
+  return null;
+}
+
+/// R = sale del terminal (va hacia el cabezal = 'regreso' de rutas_red); I = viene del cabezal (= 'ida').
+const sentidoDeServicio = (servicio) => (/-I(-|$)/i.test(String(servicio)) ? 'ida' : 'regreso');
+
+/// Última salida con hora real de `ppu` en las últimas 3 h: { ruta, sentido, realMs } o null. `planillon` = documento planillon/hoy.
+export function ultimaSalida(planillon, ppu, ahoraMs = Date.now()) {
+  if (!planillon) return null;
+  const lista = [...Object.values(planillon.salidas ?? {}).filter((s) => s?.ppu === ppu)];
+  const viene = planillon.buses?.[ppu]?.viene;
+  if (viene) lista.push(viene);
+  let mejor = null;
+  for (const s of lista) {
+    const ruta = rutaDeServicio(s.servicio);
+    if (!ruta || !s.real) continue;
+    const realMs = s.realMs ?? msDeHoraChile(planillon.dia, s.real);
+    if (realMs == null || ahoraMs - realMs > VENTANA_SALIDA_MS || realMs > ahoraMs + 5 * MIN) continue;
+    if (!mejor || realMs > mejor.realMs) mejor = { ruta, sentido: sentidoDeServicio(s.servicio), realMs };
+  }
+  return mejor;
+}
+
+/**
+ * `ultimaRuta` final del bus. `recorrido` = ubicarEnRuta de esta pasada; `anterior` = ultimaRuta guardada; `salida` = ultimaSalida;
+ * `apoyo` = { ruta, sentido } si ruta_apoyo lo tiene confirmado ahora; `hasta` = función que da la marca "visto ahora" (solo se llama si hace falta). Devuelve { ruta, sentido, hasta } o null.
+ */
+export function rutaFinal({ recorrido, anterior, salida, apoyo, ahoraMs, hasta }) {
+  if (apoyo) return { ruta: apoyo.ruta, sentido: apoyo.sentido ?? null, hasta: hasta() };
+  const vigente = anterior?.ruta && ms(anterior.hasta) > ahoraMs - VIGENCIA_ULTIMA_MS ? anterior : null;
+  // F09/F12 ya confirmada después de la última salida del planillón: gana (el GPS por calles compartidas no la pisa).
+  if (vigente && RUTAS_APOYO.includes(vigente.ruta) && (salida ? ms(vigente.hasta) > salida.realMs : recorrido?.confirmado !== true)) return vigente;
+  if (salida) {
+    const enRuta = recorrido?.ruta === salida.ruta;
+    const igual = vigente?.ruta === salida.ruta;
+    return {
+      ruta: salida.ruta,
+      sentido: enRuta ? recorrido.sentido ?? null : igual ? vigente.sentido ?? null : salida.sentido,
+      hasta: enRuta || !igual ? hasta() : vigente.hasta, // en el terminal no se refresca: la app mira su vigencia de 3 h
+    };
+  }
+  if (recorrido?.ruta && (recorrido.confirmado !== false || !vigente || recorrido.ruta === vigente.ruta)) return { ruta: recorrido.ruta, sentido: recorrido.sentido ?? null, hasta: hasta() };
+  return vigente;
+}
+
+/// Lector con caché de `planillon/hoy`: 1 lectura al empezar y luego cada 10 min como máximo. Nunca lanza (si falla, sigue con lo último).
+export function crearLectorPlanillon(db, { cacheMs = CACHE_PLANILLON_MS, log = console.warn } = {}) {
+  let datos = null;
+  let leidoMs = 0;
+  let avisado = false;
+  return async function leer(ahoraMs = Date.now()) {
+    if (ahoraMs - leidoMs < cacheMs) return datos;
+    leidoMs = ahoraMs; // también tras un fallo: se reintenta en 10 min, no en cada pasada
+    try {
+      datos = (await db.doc('planillon/hoy').get()).data() ?? null;
+      avisado = false;
+    } catch (e) {
+      if (!avisado) log(`Ruta por planillón: no se pudo leer planillon/hoy (${e.message}); sigo con el GPS.`);
+      avisado = true;
+    }
+    return datos;
+  };
+}
