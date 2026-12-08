@@ -34,10 +34,10 @@ import { fileURLToPath } from 'node:url';
 import { enTerminal, leerBitacora, patioParaEmparejar } from './bitacora.mjs';
 import { cercaDePistola, ubicarGps } from './pistola_gps.mjs';
 import { calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
-import { chile, condicionDe, crearEsEspecial, ventanaManual, corteDeCierres, estadoTaller, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, yaCerrado } from './auto_correccion.mjs';
+import { chile, condicionDe, crearEsEspecial, ventanaManual, estadoTaller, turnoACorregir, turnoAnteriorEnEspera, turnoDe, turnoManual, ultimoCierre, yaCerrado } from './auto_correccion.mjs';
 import { turnoAnterior, ventana } from './cierre_automatico.mjs';
 import { avisarEspeciales, partirEspeciales } from './turno_especial.mjs';
-import { metaYMargen } from './propuestas.mjs';
+import { autoCorrigeSola, metaYMargen } from './propuestas.mjs';
 import { claveIA, esNuevo, explicar as explicarIA, explicarSemana } from './cuadra_ia.mjs';
 
 const MIN = 60000;
@@ -595,12 +595,10 @@ export const _reiniciar = () => { Object.assign(memo, { iaT: 0, turno: null, tod
 const conGuiones = (dia) => `${dia.slice(0, 4)}-${dia.slice(4, 6)}-${dia.slice(6, 8)}`;
 const firmaCargas = (cargas) => cargas.map((c) => `${c.tr}${c.enCurso ? '*' : ''}`).sort().join(',');
 
-/// Última hora de cierre/limpieza (4 lecturas, guardadas 10 min).
+/// Última hora de cierre/limpieza (`ultimoCierre`: 10 turnos + limpieza, guardada 10 min).
 async function cierreVigente(db, ahoraMs) {
   if (memo.cierre !== undefined && memo.cierreT && ahoraMs - memo.cierreT < 10 * MIN) return memo.cierre;
-  const s = await db.collection('turnos').orderBy('cerradoEn', 'desc').limit(3).get();
-  const limpieza = (await db.doc('config/limpieza').get()).data()?.fecha?.toDate?.() ?? null;
-  memo.cierre = ms(corteDeCierres(s.docs.map((d) => d.data()), limpieza));
+  memo.cierre = ms(await ultimoCierre(db)); // misma regla que los demás robots (limit 10: varios anulados seguidos no la rompen)
   memo.cierreT = ahoraMs;
   return memo.cierre;
 }
@@ -611,11 +609,12 @@ const enVentana = (c, desde, hasta) => {
 };
 
 /// Filtros de la autocorrección (los usa autocorregir y el modo práctica): devuelve { d, b, cambios } o null.
-function cambiosDe(h, docsBus, { cierreMs, sgdcCubre, cfgSgdc }) {
+function cambiosDe(h, docsBus, { cierreMs, sgdcCorrige }) {
   if (h.estado !== 'abierto' || h.nivel !== 'seguro' || !h.propone || !['PCT_INICIAL', 'PCT_FINAL', 'PCT_META', 'PISTOLA'].includes(h.tipo)) return null;
   if (cierreMs != null && h.iniMs != null && h.iniMs <= cierreMs) return null; // una carga pertenece al turno que la cerró
-  // Si el SGDC la cubre y la corrección automática del SGDC está encendida, la hace ese robot.
-  if (cfgSgdc.activo && sgdcCubre) return null;
+  // Si el SGDC la cubre y la corrección automática del SGDC la va a hacer sola (`autoCorrigeSola`: encendida y, en modo
+  // "fuera de turno", sin admin en turno), la hace ese robot.
+  if (sgdcCorrige) return null;
   const d = docsBus.find((x) => norma(x.data().ppu ?? x.id) === h.ppu);
   if (!d) return null;
   const b = d.data();
@@ -626,11 +625,11 @@ function cambiosDe(h, docsBus, { cierreMs, sgdcCubre, cfgSgdc }) {
 
 /// Modo práctica (autocorrección apagada): lo que autocorregir habría hecho, mismos filtros y tope, sin escribir.
 /// Devuelve [{ ppu, tipo, antes, despues, en }].
-export function planPractica(hallazgos, docsBus, { cierreMs = null, sgdcCubre = false, cfgSgdc = {}, max = MAX_AUTO, ahora = null }) {
+export function planPractica(hallazgos, docsBus, { cierreMs = null, sgdcCubre = false, cfgSgdc = {}, sgdcCorrige = cfgSgdc.activo === true && sgdcCubre, max = MAX_AUTO, ahora = null }) {
   const sal = [];
   for (const h of Object.values(hallazgos)) {
     if (sal.length >= max) break;
-    const x = cambiosDe(h, docsBus, { cierreMs, sgdcCubre, cfgSgdc });
+    const x = cambiosDe(h, docsBus, { cierreMs, sgdcCorrige });
     if (!x) continue;
     // Una entrada por campo cambiado (hoy cada hallazgo propone uno solo).
     for (const c of Object.values(x.cambios)) sal.push({ ppu: h.ppu, tipo: h.tipo, antes: c.antes, despues: c.despues, en: ahora });
@@ -652,12 +651,12 @@ export function acumularPractica(acum = [], nuevas = []) {
 
 /// Hallazgos que Cuadra corrige solo: nivel 'seguro', con cambios y solo % y pistola. Devuelve cuántos corrigió.
 async function autocorregir(db, hallazgos, docsBus, { cierreMs, sgdcCubre, max = MAX_AUTO, ahora }) {
-  const cfgSgdc = (await db.doc('config/autoSgdc').get()).data() ?? {};
+  const sgdcCorrige = sgdcCubre && await autoCorrigeSola(db, new Date(ahora));
   const { FieldValue } = await import('firebase-admin/firestore');
   let n = 0;
   for (const h of Object.values(hallazgos)) {
     if (n >= max) break;
-    const x = cambiosDe(h, docsBus, { cierreMs, sgdcCubre, cfgSgdc });
+    const x = cambiosDe(h, docsBus, { cierreMs, sgdcCorrige });
     if (!x) continue;
     const { d, b, cambios } = x;
     const campos = Object.fromEntries(Object.entries(cambios).map(([k, v]) => [k, v.despues]));
@@ -779,8 +778,8 @@ export async function correrCuadra(db, { sgdc = null, probar = false, forzar = f
     }
   } else if (hayQue) {
     // Modo práctica (autocorrección apagada): se calcula lo que habría corregido, sin escribir en los buses.
-    const cfgSgdc = (await db.doc('config/autoSgdc').get()).data() ?? {};
-    practica = planPractica(hallazgos, docsBus, { cierreMs, sgdcCubre: sgdcAlDia, cfgSgdc, ahora: now });
+    const sgdcCorrige = sgdcAlDia && await autoCorrigeSola(db, ahora);
+    practica = planPractica(hallazgos, docsBus, { cierreMs, sgdcCubre: sgdcAlDia, sgdcCorrige, ahora: now });
     memo.acum = acumularPractica(memo.acum, practica);
     for (const x of practica) {
       const clave = `${turno}|${x.tipo}|${x.ppu}|${x.despues}`;
@@ -841,14 +840,14 @@ export function juzgarTurnoCerrado({ buses, cargas, sgdcT = [], bitacora = {}, a
 }
 
 /// Cuadra vuelve a juzgar un turno cerrado (por ejemplo después de consolidar su foto con el SGDC y los cargadores) y
-/// devuelve cuántas cosas siguen por revisar. No escribe nada. 4 lecturas (bitácora 2, acciones 1, cuadra/<turno>/detalle/todo 1).
+/// devuelve cuántas cosas siguen por revisar (y `informe` + `hallazgos` completos, para las dudas del turno). No escribe nada. 4 lecturas (bitácora 2, acciones 1, cuadra/<turno>/detalle/todo 1).
 /// `cargas` = cargas de Dhemax del turno (crudas); `sgdcT` = cargas del SGDC del turno.
 export async function pendientesDeTurnoCerrado(db, { key, buses, cargas, sgdcT = [], cerradoMs, sgdcAlDia = false }) {
   const bitacora = await leerBitacora(db, key);
   const acciones = (await db.doc(`cuadra/${key}/detalle/acciones`).get()).data() ?? {};
   const todo = (await db.doc(`cuadra/${key}/detalle/todo`).get()).data() ?? {};
-  const { informe } = juzgarTurnoCerrado({ buses, cargas, sgdcT, bitacora, acciones, previos: todo.hallazgos, key, cerradoMs, sgdcAlDia });
-  return { pendientes: informe.pendientes.length, informe };
+  const { informe, hallazgos } = juzgarTurnoCerrado({ buses, cargas, sgdcT, bitacora, acciones, previos: todo.hallazgos, key, cerradoMs, sgdcAlDia });
+  return { pendientes: informe.pendientes.length, informe, hallazgos };
 }
 
 /// Informe del turno que acaba de cerrarse: una última pasada sobre su foto (turnos/*), con lo anotado al cierre.
@@ -1078,10 +1077,10 @@ export async function rehacerSemana(db, clave, { ahora = new Date(), probar = fa
   return r ? { clave: sem.clave, ...r } : null;
 }
 
-/// Cada cuánto mira Cuadra en vivo (15 min; antes 10: menos vueltas, y con el semáforo en memoria ya no leen 48 docs).
+/// Cada cuánto mira Cuadra en vivo (10 min; antes 15 y antes 10: con el semáforo en memoria ya no se leen 48 docs).
 export const CUADRA_CADA_MS = 10 * MIN; // decisión del jefe (30-11): Cuadra es el supervisor de datos; con el semáforo en memoria casi no cuesta lecturas
 
-/// Para el vigilante: cada ≥ 15 min mira (en Dhemax, no en Firestore) si hay cargas nuevas o que terminaron; solo si
+/// Para el vigilante: cada ≥ 10 min mira (en Dhemax, no en Firestore) si hay cargas nuevas o que terminaron; solo si
 /// cambió corre Cuadra con el último SGDC en memoria. `estado` = objeto que guarda el vigilante entre vueltas.
 export async function cuadraSiCambio(db, sgdc, estado, { ahora = new Date(), cadaMs = CUADRA_CADA_MS, leerBuses = null, deps = {} } = {}) {
   const { cargasDhemax = cargasDhemaxEntre, marcar = marcarEnCurso, hay = hayDhemax } = deps;
@@ -1089,6 +1088,7 @@ export async function cuadraSiCambio(db, sgdc, estado, { ahora = new Date(), cad
   estado.t = ahora.getTime();
   // Turnos manuales con uno abierto: la ventana es la del turno iniciado, desde su inicio real hasta ahora (sin tope).
   const manual = await turnoManual(db);
+  if (manual.manual && !manual.turno) return false; // turnos manuales sin ninguno iniciado: no se consulta Dhemax
   const turno = manual.manual && manual.turno ? `${manual.dia}_${manual.turno}` : turnoDe(ahora);
   const [dia, t] = turno.split('_');
   let [desde, hasta] = ventana(t, dia);

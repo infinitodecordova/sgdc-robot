@@ -153,13 +153,23 @@ export async function yaCerrado(db, turno, dia) {
 }
 
 /// Los turnos no se sobreponen: el anterior se cierra antes de que empiece el otro. Entre el cambio de turno y la
-/// hora del cierre automático (07:40 / 20:40) el semáforo todavía tiene los datos del turno que terminó. Devuelve
+/// hora del cierre automático (nocturno 07:40; diurno desde 18:30 con respaldo hasta las 22:00) el semáforo todavía tiene los datos del turno que terminó. Devuelve
 /// la clave 'AAAAMMDD_AM'/'_PM' de ese turno anterior si [turno] (el de ahora) está en esa espera; si no, null.
 export function turnoAnteriorEnEspera(turno, ahora) {
   const { dia, hm } = chile(ahora);
   const [d, t] = String(turno).split('_');
-  const enEspera = d === dia && ((t === 'AM' && hm < 740) || (t === 'PM' && hm >= 2000 && hm < 2040));
-  return enEspera ? turnoDe(new Date(ahora.getTime() - 3600 * 1000)) : null;
+  const enEspera = d === dia && ((t === 'AM' && hm < 740) || (t === 'PM' && hm >= 2000 && hm < 2200));
+  if (!enEspera) return null;
+  return t === 'PM' ? `${d}_AM` : turnoDe(new Date(ahora.getTime() - 3600 * 1000)); // el diurno de hoy / el nocturno de ayer
+}
+
+/// Turno anterior que todavía espera su cierre (turnos por hora): [turnoAnteriorEnEspera] y sin cierre vigente.
+/// Con turnos manuales ([manual].manual) o ya cerrado devuelve null (se puede seguir). Una lectura solo si está en espera.
+export async function esperandoCierreAnterior(db, turno, ahora, manual = null) {
+  if (manual?.manual) return null;
+  const previo = turnoAnteriorEnEspera(turno, ahora);
+  if (previo && !(await yaCerrado(db, previo.split('_')[1], previo.split('_')[0]))) return previo;
+  return null;
 }
 
 /// Turno iniciado a mano (config/app.turnoActual) si el admin activó los turnos manuales.

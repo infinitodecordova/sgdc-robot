@@ -337,7 +337,9 @@ async function leerLugares(db) {
   let extras = [];
   try {
     extras = (await db.doc('config/lugares').get()).data()?.lista ?? [];
-  } catch {}
+  } catch (e) {
+    console.warn('no se pudieron leer los lugares extra (config/lugares), se usan los fijos:', e.message);
+  }
   return [...LUGARES, ...extras.filter((l) => l?.lat != null && l?.lng != null && l?.nombre)];
 }
 
@@ -683,7 +685,7 @@ export async function correrDigicarEnVivo({
   // Vueltas (digicar/vueltas): 1 lectura por corrida; se escribe al cerrar vueltas (agrupado, máx. 1 cada 5 min).
   const vueltas = await iniciarVueltas(db);
   const estadoSanCarlos = nuevoEstadoSanCarlos(); // OT San Carlos por GPS: qué llegadas ya se procesaron
-  const estadoVuelta = nuevoEstadoSanCarlos(); // quitar OT al volver a CH (>= 30 min en el terminal)
+  const estadoVuelta = nuevoEstadoSanCarlos(); // quitar OT al volver a CH (>= 5 min en el terminal)
   const estadoPieAndino = nuevoEstadoSanCarlos(); // OT Pie Andino (GPS y F09/F12): qué llegadas y tramos ya se procesaron
   // Salud de la batería y pastillas (digicar/salud): 1 lectura por corrida; se escribe como mucho 1 vez por hora.
   const salud = await iniciarSalud(db);
@@ -772,7 +774,7 @@ export async function correrDigicarEnVivo({
       await autoSanCarlosGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoSanCarlos });
       // OT Pie Andino: >= 10 min en el lugar, o F09/F12 por >= 1 km seguido en tramos exclusivos; nunca lanza
       await autoPieAndinoGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoPieAndino });
-      await autoQuitarOTGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoVuelta }); // >= 30 min en CH con OT San Carlos/Pie Andino; nunca lanza
+      await autoQuitarOTGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoVuelta }); // >= 5 min en CH con OT San Carlos/Pie Andino; nunca lanza
       try {
         await autoPieAndinoRuta(db, detectados, { ahora: new Date(ahoraMs), estado: estadoPieAndino }); // reintenta también las pendientes (sin lecturas si no hay)
       } catch (e) {
@@ -822,7 +824,7 @@ export async function correrDigicarEnVivo({
         console.warn(`[${horaChile()}] digiCAR: falló el inicio de sesión (${fallosLogin}/${DC_MAX_FALLOS_LOGIN}):`, e.message);
         fatal = fallosLogin >= DC_MAX_FALLOS_LOGIN;
         if (fatal && rechazosLogin >= MAX_RECHAZOS_LOGIN) {
-          await guardarPausa(db, 'digicar', { Timestamp, FieldValue }).catch(() => {});
+          await guardarPausa(db, 'digicar', { Timestamp, FieldValue }).catch((e) => console.warn('no se pudo guardar la pausa:', e.message));
           console.error('digiCAR: rechazaron el login 3 veces; pausa de 1 h (no se vuelve a intentar antes).');
         }
       } else {

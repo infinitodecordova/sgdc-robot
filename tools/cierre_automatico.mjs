@@ -20,7 +20,7 @@
 // Se apaga desde la app (config/cierreAuto.activo = false).
 
 import {
-  chile, cambiosSgdc, cambiosJornada, condicionDe, condicionPorTaller, estadoTaller, ptDePersona, jornadaDe, reasignarReservas, ultimoCierre, turnoManual, ETIQUETAS, fmt, yaCerrado,
+  chile, cambiosSgdc, cambiosJornada, cambiosTaller, condicionDe, condicionPorTaller, estadoTaller, inicioRealMs, jornadaDe, reasignarReservas, ultimoCierre, turnoManual, ETIQUETAS, fmt, yaCerrado,
 } from './auto_correccion.mjs';
 import { anotarAperturas, calzaFinal, cargasDhemaxEntre, emparejar, hayDhemax, marcarEnCurso, PISTOLAS, textoCarga, finalDudoso } from './dhemax_cruce.mjs';
 import { docsSemaforo } from './semaforo_vivo.mjs';
@@ -77,10 +77,29 @@ export function turnoAnterior(ahora) {
   return { turno: 'PM', dia: ayer };
 }
 
+/// Rango [desde, hasta) en que se buscan las cargas del turno que se cierra. Por hora: su ventana. Turno manual: desde su inicio
+/// real (lo más temprano entre cuando lo iniciaron y el inicio de su ventana) hasta ahora, sin el tope de la ventana por hora
+/// (un PM iniciado antes de las 20:00 se lleva sus cargas; un AM abierto pasadas las 20:00 también).
+export function rangoDeCargas(turno, dia, manual, ahora) {
+  if (manual?.manual) return [new Date(inicioRealMs(`${dia}_${turno}`, manual.desdeMs ?? null)), ahora];
+  return ventana(turno, dia);
+}
+
+/// Suma a [cambios] (los del SGDC/Dhemax, se modifica) lo que pide el reporte de taller con `cambiosTaller`, calculado sobre
+/// el bus ya con esos cambios. Devuelve { porTaller (valor de `condicionPor`; undefined = no tocar), otQuitada (el taller
+/// le quitó la OT del robot: marcar `condicionQuitada`) }. Un PT puesto por una persona no se quita (lo decide `cambiosTaller`).
+export function cambiosDeTaller(b, cambios, enTaller, fecha) {
+  const efectivo = { ...b };
+  for (const [k, x] of Object.entries(cambios)) efectivo[k] = x.despues;
+  const t = cambiosTaller(efectivo, enTaller);
+  for (const [k, x] of Object.entries(t)) cambios[k] = { antes: cambios[k]?.antes ?? b[k] ?? null, despues: x.despues };
+  return { porTaller: condicionPorTaller(t, fecha), otQuitada: !!(t.lugar && t.condicion?.antes === 'OT') };
+}
+
 /// Turno que toca cerrar ahora: desde las 18:30 el diurno de hoy; si no, el que acaba de terminar.
 export function turnoACerrar(ahora) {
   const { dia, hm } = chile(ahora);
-  if (hm >= 1830 && hm < 2040) return { turno: 'AM', dia };
+  if (hm >= 1830) return { turno: 'AM', dia }; // desde las 18:30 (con el respaldo sigue hasta las 22:00, ver CIERRE)
   return turnoAnterior(ahora);
 }
 
@@ -163,7 +182,8 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
   const { turno, dia } = manual.manual ? manual : turnoACerrar(ahora);
   const id = `${dia}_${turno}`;
   const v = CIERRE[turno];
-  const [desde, hasta] = ventana(turno, dia);
+  const [, hasta] = ventana(turno, dia);
+  const [desde, hastaCargas] = rangoDeCargas(turno, dia, manual, ahora); // dónde buscar las cargas (el turno manual no usa el tope por hora)
 
   // El diurno iniciado a mano también se cierra desde las 18:30 (ya pasó su horario de carga).
   const [yy, mmx, ddx] = partes(dia);
@@ -228,7 +248,7 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
   const aFecha = (x) => x?.toDate?.() ?? x ?? null;
   if (sgdcOk) {
     const g = await db.collection('sgdc')
-      .where('inicio', '>=', Timestamp.fromDate(desde)).where('inicio', '<', Timestamp.fromDate(hasta)).get();
+      .where('inicio', '>=', Timestamp.fromDate(desde)).where('inicio', '<', Timestamp.fromDate(hastaCargas)).get();
     for (const x of g.docs) {
       const c = x.data();
       todas.set(x.id, { ...c, inicio: aFecha(c.inicio), reserva: aFecha(c.reserva), fin: aFecha(c.fin) });
@@ -237,7 +257,7 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
   }
   for (const c of todas.values()) {
     const f = c.inicio ?? c.reserva;
-    if (!f || f < desde || f >= hasta) continue;
+    if (!f || f < desde || f >= hastaCargas) continue;
     if (!delTurno.has(c.ppu)) delTurno.set(c.ppu, []);
     delTurno.get(c.ppu).push(c);
     if (corte && f <= corte) continue;
@@ -263,12 +283,12 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
     try {
       const sgdcParcial = [];
       const g = await db.collection('sgdc')
-        .where('inicio', '>=', Timestamp.fromDate(desde)).where('inicio', '<', Timestamp.fromDate(hasta)).get();
+        .where('inicio', '>=', Timestamp.fromDate(desde)).where('inicio', '<', Timestamp.fromDate(hastaCargas)).get();
       for (const x of g.docs) {
         const c = x.data();
         if (c.pistola && /camilo/i.test(String(c.terminal ?? 'Camilo'))) sgdcParcial.push({ ...c, inicio: aFecha(c.inicio), fin: aFecha(c.fin) });
       }
-      const todasDh = await anotarAperturas(db, await cargasDhemaxEntre(desde, hasta));
+      const todasDh = await anotarAperturas(db, await cargasDhemaxEntre(desde, hastaCargas));
       // Ninguna carga en todo un turno es una respuesta vacía de Dhemax: se cierra como antes.
       if (!todasDh.length) throw new Error('Dhemax no trajo ninguna carga del turno');
       const deDhemax = todasDh.filter((c) => !corte || c.inicio > corte);
@@ -290,26 +310,21 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
     const ppu = String(b.ppu ?? d.id).toUpperCase().replace(/[^A-Z0-9]/g, '');
     const real = porDhemax.get(d.id);
     const cambios = sgdcOk ? cambiosSgdc(b, paraCorregir.get(ppu) ?? []) : real ? cambiosDhemax(b, real) : {};
-    let porTaller; // quién queda en `condicionPor` si el taller cambió la condición
+    // Taller: misma regla que la corrección automática del taller (`cambiosTaller`: PT, quitar PT del robot y "el taller
+    // gana" a la OT San Carlos / Pie Andino del robot). `porTaller` = quién queda en `condicionPor` (undefined = no tocar).
+    let porTaller;
+    let otQuitada = false;
     if (tallerOk) {
-      // La condición Taller va aparte de la carga (igual que la pestaña Taller y la corrección automática).
-      const c = cambios.condicion ? cambios.condicion.despues : condicionDe(b);
-      if (enTaller.has(ppu) && !c) {
-        cambios.condicion = { antes: b.condicion ?? null, despues: 'PT' };
-        porTaller = condicionPorTaller(cambios, FieldValue.serverTimestamp());
-      }
-      // Un PT puesto a mano por una persona no lo quita el robot aunque ya no esté en el reporte.
-      if (!enTaller.has(ppu) && c === 'PT' && !ptDePersona(b)) {
-        cambios.condicion = { antes: b.condicion ?? 'PT', despues: null };
-        porTaller = null;
-        if ((cambios.jornada?.despues ?? b.jornada) === 'PT') cambios.jornada = { antes: b.jornada ?? null, despues: null };
-      }
+      const t = cambiosDeTaller(b, cambios, enTaller.has(ppu), FieldValue.serverTimestamp());
+      porTaller = t.porTaller;
+      otQuitada = t.otQuitada;
     }
     if (Object.keys(cambios).length) {
       for (const [k, x] of Object.entries(cambios)) b[k] = x.despues;
       batch.update(d.ref, {
         ...Object.fromEntries(Object.entries(cambios).map(([k, x]) => [k, x.despues])),
         ...(porTaller !== undefined ? { condicionPor: porTaller } : {}),
+        ...(otQuitada ? { condicionQuitada: FieldValue.serverTimestamp() } : {}), // San Carlos / Pie Andino no la reponen por una salida anterior
         actualizado: FieldValue.serverTimestamp(),
         actualizadoPor: 'robot',
         actualizadoPorNombre: 'Cierre automático',
@@ -397,6 +412,7 @@ export async function cierreAutomatico(db, cargas, datosSgdc, { leerBuses = null
     cerradoPorNombre: 'Cierre automático',
     creado: FieldValue.serverTimestamp(),
     cerradoEn: Timestamp.fromDate(ahora),
+    ...(manual.manual && manual.desdeMs ? { iniciadoDesde: Timestamp.fromMillis(manual.desdeMs) } : {}), // la revisión lo usa para el inicio real
     automatico: true,
     verificado: { sgdc: sgdcOk, taller: tallerOk, cargadores: !!dh },
     resumen: {

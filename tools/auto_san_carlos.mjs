@@ -42,6 +42,7 @@ const PA = DESTINOS.pieAndino;
 export const LUGAR = SC.lugar;
 const VENTANA_RUTA_MS = 6 * 60 * MIN; // ver debePonerOT (detección por ruta)
 const PENDIENTE_MAX_MS = 2 * 60 * MIN; // una detección por ruta sin decidir se reintenta hasta 2 h
+const SALIDA_TARDE_MS = 10 * MIN; // una salida procesada con más atraso que esto se contrasta con digiCAR (autoSanCarlos)
 const GPS_MIN_MS = 10 * MIN; // permanencia mínima en el lugar
 export const LUGAR_GPS = SC.lugarGps; // nombre del lugar fijo de digicar_sync
 
@@ -191,11 +192,23 @@ async function procesar(db, cands, ahora, estado, destino = SC) {
 
 /// Pone OT San Carlos a los buses que salieron en 114 o 104 (planillón). Devuelve cuántos. Nunca lanza.
 /// Lecturas: config/autoOT (máx. 1 cada 10 min, solo con candidatos) y el semáforo de cada candidato nuevo.
-export async function autoSanCarlos(db, salidas, { ahora = new Date(), dia = diaChile(ahora), estado = nuevoEstado() } = {}) {
-  const cands = candidatosSanCarlos(salidas, { ahora, dia, procesados: estado.procesados }).map((c) => ({
+export async function autoSanCarlos(db, salidas, { ahora = new Date(), dia = diaChile(ahora), estado = nuevoEstado(), leerDigicar = null } = {}) {
+  let cands = candidatosSanCarlos(salidas, { ahora, dia, procesados: estado.procesados }).map((c) => ({
     ppu: c.ppu, desdeMs: c.realMs, id: c.id,
     motivo: `salió en ${c.ruta} ${c.real}`, log: `salida ${c.ruta} ${c.real}`,
   }));
+  // Salida procesada tarde (> 10 min: robot parado, interruptor apagado): si digiCAR ya ve al bus de vuelta en CH, no se pone
+  // la OT (nadie la quitaría). 1 lectura de digicar/flota solo en ese caso; si falla se sigue como siempre.
+  if (cands.some((c) => ahora.getTime() - c.desdeMs > SALIDA_TARDE_MS) && (await interruptorActivo(db, ahora, estado, SC))) {
+    try {
+      const flota = leerDigicar ? await leerDigicar() : (await db.doc('digicar/flota').get()).data()?.buses ?? {};
+      const vuelto = (c) => ahora.getTime() - c.desdeMs > SALIDA_TARDE_MS && busYaVolvio(flota[c.ppu], c.desdeMs);
+      for (const c of cands.filter(vuelto)) estado.procesados.add(c.id);
+      cands = cands.filter((c) => !vuelto(c));
+    } catch (e) {
+      console.warn(`${SC.log}: no se pudo leer digicar/flota (${String(e.message).slice(0, 80)}); sigue sin ese chequeo.`);
+    }
+  }
   return procesar(db, cands, ahora, estado, SC);
 }
 
@@ -242,11 +255,23 @@ export async function autoPieAndinoRuta(db, detecciones, { ahora = new Date(), e
 /// ¿Es una OT que puso este robot en San Carlos / Pie Andino? Nunca PT/AV/FS, OT con otro lugar ni OT puesta por una persona.
 export const esOTAutomatica = otDelRobot;
 
-/// Desde cuándo vale la OT: su marca (`condicionPor.fecha`); sin ella, el campo anti-repetición del robot. null = no se sabe.
+/// Desde cuándo vale la OT: la hora del HECHO que la motivó (`otSanCarlos` / `otPieAndino` del lugar: salida o llegada que el robot
+/// vio, aunque la haya procesado tarde); sin ella, `condicionPor.fecha` (cuándo escribió el robot) y por último el otro campo
+/// anti-repetición. null = no se sabe.
 function marcaDeOT(b) {
+  const delLugar = b.lugar === DESTINOS.pieAndino.lugar ? b[DESTINOS.pieAndino.campo] : b[DESTINOS.sanCarlos.campo];
+  if (typeof delLugar === 'number' && delLugar > 0) return delLugar;
   const m = ms(b.condicionPor?.fecha);
   if (m != null) return m;
   return Math.max(b.otSanCarlos ?? 0, b.otPieAndino ?? 0) || null;
+}
+
+/// ¿digiCAR ya ve al bus de vuelta en el Terminal CH desde después de la salida (`salidaMs`)? [busDigicar] = su entrada en
+/// `digicar/flota` ({ aqui, aquiDesde }). Con eso una salida procesada tarde no deja una OT que ya nadie quitaría.
+export function busYaVolvio(busDigicar, salidaMs) {
+  if (busDigicar?.aqui !== 'Terminal') return false;
+  const desde = ms(busDigicar.aquiDesde);
+  return desde != null && desde >= salidaMs;
 }
 
 /// ¿Se le quita la OT por un hecho (salida real o llegada a CH) que ocurrió en `eventoMs`? Debe ser posterior a la marca.

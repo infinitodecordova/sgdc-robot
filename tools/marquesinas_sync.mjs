@@ -608,7 +608,7 @@ export async function correrMarquesinas({
         console.warn(`[${horaChile()}] Marquesinas: falló el inicio de sesión (${fallosLogin}/${MAX_FALLOS_LOGIN}):`, e.message);
         fatal = fallosLogin >= MAX_FALLOS_LOGIN; // 3 seguidas: se avisa en ERRORES y termina
         if (fatal && rechazosLogin >= MAX_RECHAZOS_LOGIN && escribe) {
-          await guardarPausa(db, 'marquesinas', FS).catch(() => {});
+          await guardarPausa(db, 'marquesinas', FS).catch((e) => console.warn('no se pudo guardar la pausa:', e.message));
           console.error('Marquesinas: rechazaron el login 3 veces; pausa de 1 h (no se vuelve a intentar antes).');
         }
       } else {

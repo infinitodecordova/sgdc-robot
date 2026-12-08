@@ -30,12 +30,18 @@
 // consolidada y el resultado queda en turnos/<id>.verificacion (lo muestra el historial, con "Comprobado por Cuadra").
 // Lecturas: ~3 turnos + ~6 candados por pasada y, una vez por turno, sus cargas del SGDC (~40–80); más, si hay algo
 // que consolidar, config/autoSgdc 1 + turno 1, y para Cuadra 4. Escrituras extra: turno 1 + actividad (1 por bus).
+// Dudas del turno (dudas_turno.mjs): la revisión guarda en verificacion.dudas[] una duda por bus y campo (revisión + Cuadra, sin
+// lecturas ni escrituras extra: va en el mismo update). Después, `refrescarDudas` (al final de cada pasada, con los turnos que
+// ya están en memoria y las cargas del SGDC de la pasada) rejuzga con Cuadra hasta 2 turnos revisados hace < 48 h con dudas de
+// Cuadra pendientes, a lo más 1 vez por hora cada uno: 4 lecturas (Cuadra) + dhemax/hoy (caché) por turno rejuzgado, y solo si
+// cambió algo 1 lectura + 1 escritura (transacción). Peor caso ≈ 10 lecturas por pasada (1–2 pasadas/h) y ≤ 2 escrituras/h.
 
 import { Timestamp, FieldValue } from 'firebase-admin/firestore';
-import { cambiosTaller, chile, estadoTaller, reasignarReservas } from './auto_correccion.mjs';
+import { cambiosTaller, chile, estadoTaller, inicioRealMs, reasignarReservas } from './auto_correccion.mjs';
 import { ventana } from './cierre_automatico.mjs';
 import { correccionDe } from './propuestas.mjs';
 import { pendientesDeTurnoCerrado } from './cuadra.mjs';
+import { igual, anotadoDe, cargaDeCargador, cargaDeSgdc, dudaRevision, dudasDeCuadra, mezclarDudas, resolverLasQueYaCuadran } from './dudas_turno.mjs';
 import { anotarAperturas, calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, paraFirestore, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
 
 // Sin hora de cierre (no pasa con turnos cerrados): el SGDC tiene que llegar 20 min después del fin de la ventana.
@@ -165,6 +171,7 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
   info.correcciones ??= [];
   info.erroresSgdc ??= [];
   info.cortas ??= [];
+  info.dudas ??= []; // una duda estructurada por problema (ver dudas_turno.mjs)
   const porBus = new Map();
   for (const c of cargas) {
     const p = norma(c.ppu);
@@ -196,6 +203,11 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
   const explicadas = new Set(); // cargas dobles que calzan con un bus anotado sin carga
 
   const out = [];
+  // Un problema = su línea del aviso + su duda estructurada (con los datos que ya se tienen a mano).
+  const aviso = (texto, duda) => {
+    out.push(texto);
+    info.dudas.push(dudaRevision({ texto: duda.corto ?? texto, ...duda }));
+  };
   const enFoto = new Set();
   for (const b of t.buses ?? []) {
     const ppu = norma(b.ppu ?? b.id);
@@ -218,8 +230,11 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
     }
     // Cambio de pistola anotado a una pistola distinta de la que muestra el cargador.
     if (real?.continuaEn && b.incidencia === 'CAMBIO' && b.pistolaNueva && real.continuaEn !== b.pistolaNueva) {
-      out.push(`${ppu}: anotado con cambio a ${b.pistolaNueva} y el cargador lo tiene siguiendo en ${real.continuaEn} ` +
-        `(${textoCarga(real, hm)}).`);
+      aviso(`${ppu}: anotado con cambio a ${b.pistolaNueva} y el cargador lo tiene siguiendo en ${real.continuaEn} ` +
+        `(${textoCarga(real, hm)}).`, {
+        ppu, campo: 'otro', corto: `Anotó cambio a ${b.pistolaNueva}; el cargador sigue en ${real.continuaEn}`,
+        anotado: anotadoDe(b), cargador: cargaDeCargador(real),
+      });
     }
     if (anotadoCargado && !l.length) {
       // ¿Hay una carga doble en su misma pistola? Esa es probablemente la suya.
@@ -240,40 +255,65 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
       if (real) {
         // El SGDC no la tiene pero el cargador sí: solo importa que el % final calce.
         if (!finalDudoso(real) && !calzaFinal(b.pctFinal, real.sf, TOLERANCIA)) {
-          out.push(`${ppu}: anotado con ${b.pctFinal} % final y el cargador dice ${real.sf} % ` +
-            `(${textoCarga(real, hm)}; el SGDC no tiene la carga).`);
+          aviso(`${ppu}: anotado con ${b.pctFinal} % final y el cargador dice ${real.sf} % ` +
+            `(${textoCarga(real, hm)}; el SGDC no tiene la carga).`, {
+            ppu, campo: 'pctFinal', corto: `Anotó ${b.pctFinal} % final; el cargador dice ${real.sf} %`,
+            anotado: anotadoDe(b), cargador: cargaDeCargador(real),
+            propone: { campo: 'pctFinal', valor: real.sf, fuente: 'cargador' },
+          });
         } else {
           info.confirmadas.push(ppu);
         }
       } else if (m?.estado === 'ambigua') {
-        out.push(`${ppu}: anotado como cargado (${como}); el SGDC no tiene la carga y en el cargador ` +
-          `${b.coordenada} hay ${m.opciones.length} que podrían ser suyas: ${m.opciones.map((x) => textoCarga(x, hm)).join(' · ')}.`);
+        aviso(`${ppu}: anotado como cargado (${como}); el SGDC no tiene la carga y en el cargador ` +
+          `${b.coordenada} hay ${m.opciones.length} que podrían ser suyas: ${m.opciones.map((x) => textoCarga(x, hm)).join(' · ')}.`, {
+          ppu, campo: 'carga', corto: `Anotó carga en ${b.coordenada}; el cargador tiene ${m.opciones.length} posibles`,
+          anotado: anotadoDe(b),
+        });
       } else if (m?.otraPistola) {
-        out.push(`${ppu}: anotado como cargado (${como}), pero el cargador ${b.coordenada} no tiene una carga que ` +
+        aviso(`${ppu}: anotado como cargado (${como}), pero el cargador ${b.coordenada} no tiene una carga que ` +
           `calce y en ${m.otraPistola.pistola} hay una sin anotar con el mismo % inicial ` +
-          `(${textoCarga(m.otraPistola, hm)}): ¿se anotó mal la pistola?`);
+          `(${textoCarga(m.otraPistola, hm)}): ¿se anotó mal la pistola?`, {
+          ppu, campo: 'pistola', corto: `Anotó ${b.coordenada}; en ${m.otraPistola.pistola} hay una carga parecida sin anotar`,
+          anotado: anotadoDe(b), cargador: cargaDeCargador(m.otraPistola),
+        });
       } else if (dh && conPistola) {
-        out.push(`${ppu}: anotado como cargado (${como}) y ni el SGDC ni el cargador (Dhemax) tienen una carga ` +
-          `que calce en ${b.coordenada}.`);
+        aviso(`${ppu}: anotado como cargado (${como}) y ni el SGDC ni el cargador (Dhemax) tienen una carga ` +
+          `que calce en ${b.coordenada}.`, {
+          ppu, campo: 'carga', corto: `Anotó carga en ${b.coordenada}; ni el SGDC ni el cargador la tienen`, anotado: anotadoDe(b),
+        });
       } else if (b.sinPatio === true) {
         sinPatio.push(`${ppu} (${como})`);
       } else {
-        out.push(`${ppu}: anotado como cargado (${como}) y el SGDC no tiene ninguna carga suya en el turno.`);
+        aviso(`${ppu}: anotado como cargado (${como}) y el SGDC no tiene ninguna carga suya en el turno.`, {
+          ppu, campo: 'carga', corto: 'Anotó carga; el SGDC no tiene ninguna suya', anotado: anotadoDe(b),
+        });
       }
     }
     if ((b.jornada === 'NI' || b.motivo) && anotadoCargado) {
-      out.push(`${ppu}: marcado sin carga (${b.motivo ?? "NI"}) pero tiene ${como}.`);
+      aviso(`${ppu}: marcado sin carga (${b.motivo ?? "NI"}) pero tiene ${como}.`, {
+        ppu, campo: 'carga', corto: `Marcado sin carga (${b.motivo ?? 'NI'}) pero tiene ${como}`, anotado: anotadoDe(b),
+      });
     }
     // Anotado con carga y el SGDC también la tiene: ¿cuadran la pistola y el % final?
     // Cambio de pistola anotado: el SGDC tiene que tener también la parte en la pistola nueva.
     if (l.length && conPistola && b.incidencia === 'CAMBIO' && PISTOLAS.has(b.pistolaNueva) &&
         !l.some((c) => c.pistola === b.pistolaNueva)) {
-      out.push(`${ppu}: anotado con cambio de pistola ${b.coordenada} → ${b.pistolaNueva} y el SGDC lo tiene en ` +
-        `${[...new Set(l.map((c) => c.pistola ?? '—'))].join(', ')}.`);
+      aviso(`${ppu}: anotado con cambio de pistola ${b.coordenada} → ${b.pistolaNueva} y el SGDC lo tiene en ` +
+        `${[...new Set(l.map((c) => c.pistola ?? '—'))].join(', ')}.`, {
+        ppu, campo: 'pistola', corto: `Anotó cambio ${b.coordenada} → ${b.pistolaNueva}; el SGDC no tiene la pistola nueva`,
+        anotado: anotadoDe(b), sgdc: cargaDeSgdc(l[l.length - 1]),
+      });
     }
     if (l.length && conPistola && !l.some((c) => c.pistola === b.coordenada)) {
-      out.push(`${ppu}: anotado en ${b.coordenada} y el SGDC lo tiene cargando en ` +
-        `${[...new Set(l.map((c) => c.pistola ?? '—'))].join(', ')}.`);
+      const pistolasSgdc = [...new Set(l.map((c) => c.pistola ?? '—'))];
+      // Propuesta solo si el SGDC tiene una sola pistola y el cargador (si lo hay) no dice otra.
+      const unica = pistolasSgdc.length === 1 && PISTOLAS.has(pistolasSgdc[0]) && (!real || real.pistola === pistolasSgdc[0]);
+      aviso(`${ppu}: anotado en ${b.coordenada} y el SGDC lo tiene cargando en ${pistolasSgdc.join(', ')}.`, {
+        ppu, campo: 'pistola', corto: `Anotó ${b.coordenada}; el SGDC lo tiene en ${pistolasSgdc.join(', ')}`,
+        anotado: anotadoDe(b), sgdc: cargaDeSgdc(l[l.length - 1]), cargador: cargaDeCargador(real),
+        propone: unica ? { campo: 'pistola', valor: pistolasSgdc[0], fuente: real ? 'cargador' : 'sgdc' } : null,
+      });
     }
     const ultima = l[l.length - 1];
     if (l.length && real) {
@@ -282,16 +322,24 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
       const sgdcSirve = ultima?.estado === 'Finalizada' && ultima.socFin != null && !cortadas.has(ultima);
       const conSgdc = sgdcSirve && !difiere(b.pctFinal, ultima.socFin);
       if (!conSgdc && !finalDudoso(real) && !calzaFinal(b.pctFinal, real.sf, TOLERANCIA)) {
-        out.push(`${ppu}: anotado con ${b.pctFinal} % final y el cargador dice ${real.sf} % (${textoCarga(real, hm)}` +
-          `${ultima?.socFin != null && ultima.socFin !== real.sf ? `; el SGDC dice ${ultima.socFin} %` : ''}).`);
+        aviso(`${ppu}: anotado con ${b.pctFinal} % final y el cargador dice ${real.sf} % (${textoCarga(real, hm)}` +
+          `${ultima?.socFin != null && ultima.socFin !== real.sf ? `; el SGDC dice ${ultima.socFin} %` : ''}).`, {
+          ppu, campo: 'pctFinal', corto: `Anotó ${b.pctFinal} % final; el cargador dice ${real.sf} %`,
+          anotado: anotadoDe(b), sgdc: cargaDeSgdc(ultima), cargador: cargaDeCargador(real),
+          propone: { campo: 'pctFinal', valor: real.sf, fuente: 'cargador' },
+        });
       }
     } else if (ultima?.estado === 'Finalizada' && ultima.socFin != null && !cortadas.has(ultima) && b.pctFinal != null &&
         Math.abs(b.pctFinal - ultima.socFin) > TOLERANCIA) {
       if (b.sinPatio === true) {
         sinPatio.push(`${ppu} (anotado ${b.pctFinal} % final, el SGDC alcanzó a registrar ${ultima.socFin} %)`);
       } else {
-        out.push(`${ppu}: anotado con ${b.pctFinal} % final y el SGDC dice ${ultima.socFin} % ` +
-          `(${ultima.pistola ?? '—'}, terminó ${hm(finDe(ultima))}).`);
+        aviso(`${ppu}: anotado con ${b.pctFinal} % final y el SGDC dice ${ultima.socFin} % ` +
+          `(${ultima.pistola ?? '—'}, terminó ${hm(finDe(ultima))}).`, {
+          ppu, campo: 'pctFinal', corto: `Anotó ${b.pctFinal} % final; el SGDC dice ${ultima.socFin} %`,
+          anotado: anotadoDe(b), sgdc: cargaDeSgdc(ultima),
+          propone: { campo: 'pctFinal', valor: ultima.socFin, fuente: 'sgdc' },
+        });
       }
     }
     // El SGDC tiene carga y la foto no tiene pistola: sin % final, o marcado sin carga (NI / motivo, SRSC67 20-11: 132 kWh
@@ -306,16 +354,22 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
         info.cortas.push(`${ppu} (${u.pistola ?? '—'}, ${pct(l[0].socInicio, u.socFin)}${f ? `, ${hm(f)}` : ''})`);
         continue;
       }
-      out.push(`${ppu}: el SGDC tiene carga (${u.pistola ?? '—'}, ${pct(l[0].socInicio, u.socFin)}` +
+      aviso(`${ppu}: el SGDC tiene carga (${u.pistola ?? '—'}, ${pct(l[0].socInicio, u.socFin)}` +
         `${f ? `, ${hm(f)}` : ''}) y en el turno no quedó anotada` +
-        `${sinCargaEnFoto ? ` (en la foto figura sin carga: ${b.motivo ?? 'NI'}, sin pistola)` : ''}.`);
+        `${sinCargaEnFoto ? ` (en la foto figura sin carga: ${b.motivo ?? 'NI'}, sin pistola)` : ''}.`, {
+        ppu, campo: 'carga', corto: `El SGDC tiene carga (${u.pistola ?? '—'}, ${pct(l[0].socInicio, u.socFin)}) y no quedó anotada`,
+        anotado: anotadoDe(b), sgdc: cargaDeSgdc({ ...u, socInicio: l[0].socInicio }),
+      });
     }
   }
   // Cargas del cargador que no son de ningún bus anotado y que el SGDC tampoco tiene.
   for (const s of dh?.sinAnotar ?? []) {
     const prop = s.dueno?.fuente === 'patio' ? ` Según el patio sería de ${s.dueno.ppu}.` : '';
-    out.push(`Cargador ${s.pistola}: cargó ${textoCarga(s, hm)} y no quedó anotado ningún bus ` +
-      `(el SGDC tampoco tiene la carga).${prop}`);
+    aviso(`Cargador ${s.pistola}: cargó ${textoCarga(s, hm)} y no quedó anotado ningún bus ` +
+      `(el SGDC tampoco tiene la carga).${prop}`, {
+      ppu: s.dueno?.fuente === 'patio' ? s.dueno.ppu : null, pistola: s.pistola, campo: 'carga',
+      corto: `Cargador ${s.pistola} cargó ${pct(s.si, s.sf)} % y nadie lo anotó`, cargador: cargaDeCargador(s),
+    });
   }
   // Cargas dobles que ningún bus anotado explica: igual se avisan (una es de otro bus).
   const avisadas = new Set();
@@ -323,8 +377,11 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
     if (explicadas.has(c) || explicadas.has(otra) || avisadas.has(c)) continue;
     avisadas.add(c);
     avisadas.add(otra);
-    out.push(`${ppu}: el SGDC lo tiene cargando en dos pistolas a la vez (${c.pistola} ${hm(c.inicio)} y ` +
-      `${otra.pistola} ${hm(otra.inicio)}). Una de esas cargas es de otro bus (patente mal digitada).`);
+    aviso(`${ppu}: el SGDC lo tiene cargando en dos pistolas a la vez (${c.pistola} ${hm(c.inicio)} y ` +
+      `${otra.pistola} ${hm(otra.inicio)}). Una de esas cargas es de otro bus (patente mal digitada).`, {
+      ppu, campo: 'otro', corto: `El SGDC lo tiene en ${c.pistola} y ${otra.pistola} a la vez (patente mal digitada)`,
+      sgdc: cargaDeSgdc(c),
+    });
   }
 
   const externos = new Set((t.externos ?? []).map((e) => norma(e.ppu ?? e.id)));
@@ -332,8 +389,10 @@ export function problemasTurno(t, cargas, sugerencias = [], sinPatio = [], dh = 
     if (enFoto.has(ppu) || externos.has(ppu)) continue;
     const u = l[l.length - 1];
     const f = aFecha(u.inicio ?? u.reserva);
-    out.push(`${ppu}: cargó en el terminal según el SGDC (${u.pistola ?? '—'}${f ? `, ${hm(f)}` : ''}) ` +
-      'y no está en el turno ni en otros terminales.');
+    aviso(`${ppu}: cargó en el terminal según el SGDC (${u.pistola ?? '—'}${f ? `, ${hm(f)}` : ''}) ` +
+      'y no está en el turno ni en otros terminales.', {
+      ppu, campo: 'otro', corto: `Cargó según el SGDC (${u.pistola ?? '—'}) y no está en el turno`, sgdc: cargaDeSgdc(u),
+    });
   }
   return out;
 }
@@ -390,7 +449,7 @@ export async function consolidarFoto(db, turnoId, correcciones, { ahora = new Da
     tx.update(ref, { buses, ...(provisional ? { verificacion: provisional(aplicadas) } : {}) });
     for (const c of aplicadas) {
       tx.set(db.collection('actividad').doc(), {
-        fecha: FieldValue.serverTimestamp(), uid: null, nombre: NOMBRE_CONSOLIDADO, tipo: 'Editó turno',
+        fecha: FieldValue.serverTimestamp(), uid: 'robot', nombre: NOMBRE_CONSOLIDADO, tipo: 'Editó turno',
         detalle: `Turno ${titulo}: ${c.ppu} ${c.tipo === 'pctFinal' ? '% final' : 'pistola'} ${c.anotado} → ${c.real} ` +
           '(consolidado con SGDC y cargador)',
         ppu: c.ppu,
@@ -431,6 +490,22 @@ export function estadoRevision({ cerradoEn, hasta, datosSgdc, cargasTurno = [], 
   return { finEfectivo, terminoHace, sgdcCubre, soloCargadores, enProceso, espera };
 }
 
+/// Desde cuándo cuentan las cargas de un turno cerrado (Date): lo más tarde entre el cierre del turno anterior (una carga
+/// pertenece al turno que la cerró) y el inicio real del turno (el menor entre cuando lo iniciaron a mano, guardado en
+/// `iniciadoDesde` por el cierre automático, y el inicio de su ventana). [turnos] = los docs de la pasada (data()), para
+/// hallar el cierre anterior sin leer más. Sin cierre anterior conocido ni `iniciadoDesde` queda la ventana por hora.
+export function desdeDeRevision(t, dia, turnos = []) {
+  const iniciado = aFecha(t.iniciadoDesde)?.getTime?.() ?? null;
+  let desde = inicioRealMs(`${dia}_${t.turno}`, iniciado);
+  const cierre = aFecha(t.cerradoEn)?.getTime?.() ?? null;
+  for (const o of turnos) {
+    if (o === t || o.anulado === true) continue;
+    const c = aFecha(o.cerradoEn)?.getTime?.() ?? null;
+    if (c != null && cierre != null && c < cierre && c > desde) desde = c;
+  }
+  return new Date(desde);
+}
+
 /**
  * @param db Firestore
  * @param cargas cargas del SGDC de esta pasada (inicio/reserva/fin como Date)
@@ -445,7 +520,8 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
     const t = d.data();
     if (t.anulado === true || !t.dia || !['AM', 'PM'].includes(t.turno)) continue;
     const dia = t.dia.replace(/-/g, '');
-    const [desde, hasta] = ventana(t.turno, dia);
+    const [, hasta] = ventana(t.turno, dia);
+    const desde = desdeDeRevision(t, dia, s.docs.map((x) => x.data()));
     const titulo = `${nombre(t.turno)} del ${+dia.slice(6, 8)}/${+dia.slice(4, 6)}`;
     const candado = db.collection('privado').doc(`revision_${d.id}`);
     const refDh = db.collection('dhemaxTurnos').doc(d.id);
@@ -585,12 +661,14 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
     }
     // Cuadra juzga la foto ya consolidada (necesita los cargadores).
     let cuadra = null;
+    let dudasCuadra = [];
     if (deDhemax.length) {
       try {
-        const { pendientes } = await pendientesDeTurnoCerrado(db, {
+        const { pendientes, informe, hallazgos } = await pendientesDeTurnoCerrado(db, {
           key: `${dia}_${t.turno}`, buses: tFoto.buses, cargas: deDhemax, sgdcT: delTurno,
           cerradoMs: aFecha(t.cerradoEn)?.getTime() ?? hasta.getTime(), sgdcAlDia: !soloCargadores,
         });
+        dudasCuadra = dudasDeCuadra(informe, hallazgos, tFoto.buses);
         cuadra = cuadraDe({ problemas: problemas.length, pendientesCuadra: pendientes, en: FieldValue.serverTimestamp() });
         console.log(`Revisión de turnos: ${titulo} · Cuadra: ${cuadra.ok ? 'comprobado' : `${cuadra.pendientes} por revisar`}.`);
       } catch (e) {
@@ -607,9 +685,12 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
           ...info.correcciones,
         ],
         ...(cuadra ? { cuadra } : {}),
+        // Dudas del turno (revisión + Cuadra, una por bus y campo): las resuelve el admin/supervisor desde la app.
+        dudas: mezclarDudas([], [...info.dudas, ...dudasCuadra]),
         revisado: FieldValue.serverTimestamp(),
       },
     });
+    ultimoRefresco.set(d.id, ahora.getTime());
     if (!soloCargadores && !problemas.length) {
       const cerrado = aFecha(t.cerradoEn);
       await resolverAvisoCierre(db, `cierre_${dia}_${t.turno}`, info.confirmadas.length, {
@@ -673,6 +754,96 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
     }, { merge: true });
     console.log(`Aviso al admin: turno ${titulo}, ${problemas.length} a revisar.`);
   }
+  if (!probar) {
+    try {
+      await refrescarDudas(db, s.docs.map((x) => ({ id: x.id, t: x.data() })), cargas, datosSgdc, { ahora });
+    } catch (e) {
+      console.log(`Revisión de turnos: no se pudieron refrescar las dudas (${e.message}).`);
+    }
+  }
+}
+
+// --- Refresco de las dudas con Cuadra (después de la revisión; el turno ya está en memoria) ---
+const REFRESCO_H = 48; // solo turnos revisados hace menos de esto
+const REFRESCO_MIN = 60; // un mismo turno se rejuzga a lo más cada tanto (memoria de la corrida)
+export const MAX_REFRESCOS = 2; // turnos por pasada
+const ultimoRefresco = new Map();
+/// Solo para pruebas.
+export const olvidarRefrescos = () => ultimoRefresco.clear();
+
+/// ¿Este turno cerrado necesita que Cuadra lo vuelva a juzgar? Revisado hace poco, con `dudas` (los turnos viejos sin
+/// `dudas` no se tocan: su `cuadra.pendientes` mezcla la revisión y no se puede separar) y con algo pendiente de Cuadra.
+export function necesitaRefresco(t, ahora = new Date(), ultimo = null) {
+  const v = t?.verificacion;
+  if (!v?.revisado || !Array.isArray(v.dudas) || t.anulado === true) return false;
+  const cierre = aFecha(t.cerradoEn)?.getTime?.() ?? null;
+  if (cierre == null || ahora.getTime() - cierre > REFRESCO_H * 3600000) return false;
+  if (ultimo != null && ahora.getTime() - ultimo < REFRESCO_MIN * 60000) return false;
+  const juzgado = aFecha(v.cuadra?.en)?.getTime?.() ?? null;
+  if (juzgado != null && ahora.getTime() - juzgado < REFRESCO_MIN * 60000) return false;
+  return v.dudas.some((d) => d.estado === 'pendiente' && d.fuente === 'cuadra');
+}
+
+/// Calcula el cambio de `verificacion` (puro): mezcla las dudas guardadas con el juicio nuevo de Cuadra y cuenta las
+/// pendientes. Devuelve null si no cambia nada. `{ dudas, pendientes }` si hay que escribir.
+export function cambioDeDudas(verificacion, buses, dudasCuadra, en = null) {
+  const viejas = verificacion?.dudas ?? [];
+  const mezcladas = resolverLasQueYaCuadran(mezclarDudas(viejas, dudasCuadra, { cuadraVigente: true, en }), buses, en);
+  const pendientes = mezcladas.filter((d) => d.estado === 'pendiente').length;
+  if (mezcladas === viejas && verificacion?.cuadra?.pendientes === pendientes) return null;
+  return { dudas: mezcladas, pendientes };
+}
+
+/**
+ * Cuadra vuelve a juzgar (máx. MAX_REFRESCOS turnos por pasada) los turnos cerrados con dudas de Cuadra pendientes, y
+ * actualiza `verificacion.dudas` y `verificacion.cuadra` solo si cambió algo (transacción: no pisa lo que una persona
+ * resolvió mientras tanto). Usa lo que ya está en memoria: los turnos de la revisión y las cargas del SGDC de la pasada.
+ * Costo por turno rejuzgado: 4 lecturas (Cuadra) + `dhemax/hoy` (caché 2 min) + Dhemax por HTTP; si escribe, 1 lectura +
+ * 1 escritura más. Sin cargas del SGDC del turno o sin Dhemax no hace nada.
+ * @param docs [{ id, t }] turnos de la pasada
+ */
+export async function refrescarDudas(db, docs, cargas, datosSgdc, { ahora = new Date(), max = MAX_REFRESCOS } = {}) {
+  if (!hayDhemax()) return 0;
+  let n = 0;
+  const todos = docs.map((x) => x.t);
+  for (const { id, t } of docs) {
+    if (n >= max) break;
+    if (!necesitaRefresco(t, ahora, ultimoRefresco.get(id) ?? null)) continue;
+    const dia = t.dia.replace(/-/g, '');
+    const cerradoMs = aFecha(t.cerradoEn).getTime();
+    const desde = desdeDeRevision(t, dia, todos);
+    const enV = (c) => {
+      const f = c.inicio ?? c.reserva;
+      return f && f >= desde && f.getTime() < cerradoMs && /camilo/i.test(String(c.terminal ?? 'Camilo Henriquez'));
+    };
+    const sgdcT = (cargas ?? []).filter(enV);
+    if (!sgdcT.length) continue; // sin cargas del SGDC de ese turno en esta pasada no se puede juzgar
+    ultimoRefresco.set(id, ahora.getTime());
+    n++;
+    const sgdcAlDia = !!datosSgdc && datosSgdc.getTime() >= cerradoMs + 20 * 60000;
+    const deDhemax = await anotarAperturas(db, await cargasDhemaxEntre(desde, new Date(cerradoMs)));
+    if (!deDhemax.length) continue;
+    const { informe, hallazgos } = await pendientesDeTurnoCerrado(db, {
+      key: `${dia}_${t.turno}`, buses: t.buses, cargas: deDhemax, sgdcT, cerradoMs, sgdcAlDia,
+    });
+    const dudasCuadra = dudasDeCuadra(informe, hallazgos, t.buses);
+    if (!cambioDeDudas(t.verificacion, t.buses, dudasCuadra)) continue;
+    const ref = db.collection('turnos').doc(id);
+    const escribio = await db.runTransaction(async (tx) => {
+      const vivo = (await tx.get(ref)).data();
+      // Si alguien tocó las dudas (o el turno) desde que se leyó, se deja para la próxima pasada.
+      if (!vivo || vivo.anulado === true || !igual(vivo.verificacion?.dudas, t.verificacion.dudas)) return false;
+      const c = cambioDeDudas(vivo.verificacion, vivo.buses, dudasCuadra, Timestamp.fromDate(ahora));
+      if (!c) return false;
+      tx.update(ref, {
+        'verificacion.dudas': c.dudas,
+        'verificacion.cuadra': { ok: c.pendientes === 0, pendientes: c.pendientes, en: FieldValue.serverTimestamp() },
+      });
+      return true;
+    });
+    if (escribio) console.log(`Revisión de turnos: dudas de ${id} actualizadas con Cuadra.`);
+  }
+  return n;
 }
 
 // Prueba local (solo lee, no escribe nada):

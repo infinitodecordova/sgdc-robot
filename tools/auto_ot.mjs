@@ -8,7 +8,7 @@
 // carga de Dhemax posterior (de otro bus) podría dar una señal falsa. Solo cuenta la carga que empezó tras la marca OT.
 // Nunca toca PT/AV/FS, ni la jornada (salvo la sigla vieja PIEA/TSC, que ERA la condición), ni % ni pistola.
 
-import { condicionDe, inicioRealMs, turnoACorregir, turnoAnteriorEnEspera, turnoManual, ultimoCierre } from './auto_correccion.mjs';
+import { condicionDe, esperandoCierreAnterior, inicioRealMs, turnoACorregir, turnoManual, ultimoCierre } from './auto_correccion.mjs';
 import { PISTOLAS } from './dhemax_cruce.mjs';
 import { docsSemaforo } from './semaforo_vivo.mjs';
 
@@ -74,7 +74,7 @@ export async function autoQuitarOT(db, cargasSgdc, { leerBuses = null, ahora = n
     console.log('Auto OT: no hay turno iniciado, no se toca.');
     return 0;
   }
-  if (turnoAnteriorEnEspera(turno, ahora)) {
+  if (await esperandoCierreAnterior(db, turno, ahora, manual)) {
     console.log('Auto OT: el turno anterior aún no se cierra, no se toca.');
     return 0;
   }

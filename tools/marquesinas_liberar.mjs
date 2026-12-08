@@ -375,7 +375,7 @@ export class Liberador {
   #anotarNo(c, motivo) {
     if (this.ultimoMotivo.get(c.nombre) === motivo) return;
     this.ultimoMotivo.set(c.nombre, motivo);
-    this.log(`Marquesinas liberar: ${c.nombre}${c.ppu ? ` ${c.ppu}` : ''} → no (${motivo})`);
+    this.log(`Marquesinas liberar: ${c.nombre} → no (${motivo})`); // el log es público: sin patente
   }
 
   /// Clave de la partida: una por pistola + bus + inicio del operativo (sin puntos: va como campo de Firestore).
@@ -416,7 +416,7 @@ export class Liberador {
     if (d.anotarOdo) await this.#anotarOdo(c, entradas.digicarBus.odometro, ahora);
     if (!d.liberar) return this.#anotarNo(c, d.motivo);
     this.ultimoMotivo.delete(c.nombre);
-    const quien = `${c.nombre}${c.ppu ? ` ${c.ppu}` : ''}`;
+    const quien = c.nombre; // el log es público: la pistola sí, la patente no (queda en config/liberarPistolas.ultimas)
 
     if (modo === 'simular') {
       const clave = this.#claveOdo(c);
@@ -540,7 +540,7 @@ export class Liberador {
         const r = resueltas.find((y) => y.nombre === e.pistola && y.en === e.en);
         return r ? { ...e, confirmado: r.confirmado } : e;
       }));
-      for (const r of resueltas) this.log(`Marquesinas liberar: ${r.nombre}${r.ppu ? ` ${r.ppu}` : ''} → ${r.confirmado ? 'confirmada (ya no está operativa con ese bus)' : 'no se confirmó'}`);
+      for (const r of resueltas) this.log(`Marquesinas liberar: ${r.nombre} → ${r.confirmado ? 'confirmada (ya no está operativa con ese bus)' : 'no se confirmó'}`);
     } catch (e) {
       this.log(`Marquesinas liberar: no pude anotar la confirmación (${recorteSeguro(e?.message, 80)})`);
     }

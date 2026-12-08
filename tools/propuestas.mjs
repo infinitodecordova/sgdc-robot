@@ -11,7 +11,9 @@
 // (`propuestaDescartada` = clave). Corre con el vigilante del SGDC (una vez por hora): lee los 48 buses y Dhemax;
 // escribe solo cuando hay una propuesta nueva.
 import { calzaFinal, emparejar, cargasDhemaxEntre, finalDudoso, hayDhemax, marcarEnCurso } from './dhemax_cruce.mjs';
-import { adminEnTurno, chile, turnoACorregir } from './auto_correccion.mjs';
+import {
+  adminEnTurno, chile, crearEsEspecial, esperandoCierreAnterior, perteneceAlTurno, turnoACorregir, turnoManual, ultimoCierre, ventanaManual,
+} from './auto_correccion.mjs';
 import { docsSemaforo } from './semaforo_vivo.mjs';
 import { ventana } from './cierre_automatico.mjs';
 
@@ -153,11 +155,24 @@ export function propuestaObsoleta(b) {
 
 /// ¿La corrección automática del SGDC va a poner sola el % final (config/autoSgdc activa y sin admin en turno si
 /// está en "fuera de turno")? Entonces no se propone PCT_FINAL (auto_correccion.mjs: cambiosSgdc pisa el % final).
-async function autoCorrigeSola(db, ahora) {
+export async function autoCorrigeSola(db, ahora) {
   const cfg = (await db.doc('config/autoSgdc').get()).data() ?? {};
   if (!cfg.activo) return false;
   if ((cfg.modo ?? 'fueraDeTurno') === 'fueraDeTurno') return !(await adminEnTurno(db, ahora));
   return true;
+}
+
+/// Deja solo las cargas que pertenecen al turno que se corrige, con la misma regla que `autoCorregir` (perteneceAlTurno
+/// con turno manual y último cierre/limpieza; la de turno especial no es de ningún turno). [inicioDe] = ms de inicio de la
+/// carga. [ctx] = { turno, manual: {manual, desdeMs}, cierreMs, esEspecial: async (ms) => bool }.
+export async function delTurno(lista, inicioDe, { turno, manual, cierreMs = null, esEspecial = async () => false }) {
+  const r = [];
+  for (const c of lista) {
+    const i = inicioDe(c);
+    if (i == null || (await esEspecial(i))) continue;
+    if (perteneceAlTurno(i, { turno, manual: manual?.manual === true, desdeMs: manual?.desdeMs ?? null, cierreMs })) r.push(c);
+  }
+  return r;
 }
 
 /// [cargasSgdc] = cargas del SGDC ya traídas por el vigilante (aCarga: { ppu, pistola, inicio, fin, socInicio, socFin,
@@ -166,18 +181,22 @@ async function autoCorrigeSola(db, ahora) {
 export async function proponerIncidencias(db, cargasSgdc = [], { leerBuses = null } = {}) {
   if (!hayDhemax()) return;
   const ahora = new Date();
-  const turno = await turnoACorregir(db, ahora); // 'AAAAMMDD_AM' / '_PM', o null (turnos manuales sin iniciar)
+  const manual = await turnoManual(db);
+  const turno = await turnoACorregir(db, ahora, manual); // 'AAAAMMDD_AM' / '_PM', o null (turnos manuales sin iniciar)
   if (!turno) return;
+  // Mismas reglas que autoCorregir: el turno anterior sin cerrar espera, lo cerrado no se toca, lo especial no es de nadie.
+  if (await esperandoCierreAnterior(db, turno, ahora, manual)) return;
   const [dia, t] = turno.split('_');
-  const [desde, hasta] = ventana(t, dia);
-  const cargas = await cargasDhemaxEntre(desde, ahora);
+  const [desde] = manual.manual ? ventanaManual(manual, ahora) : ventana(t, dia);
+  const cierre = await ultimoCierre(db, turno);
+  const ctx = { turno, manual, cierreMs: cierre ? cierre.getTime() : null, esEspecial: crearEsEspecial(db, manual) };
+  const cargas = await delTurno(await cargasDhemaxEntre(desde, ahora), (c) => aMs(c.inicio), ctx);
   if (!cargas.length) return;
   await marcarEnCurso(cargas, ahora.getTime());
   // SGDC del turno (solo el terminal Camilo, con pistola), por patente.
-  const sgdc = (cargasSgdc ?? []).filter((c) => {
-    const i = aMs(c.inicio);
-    return c.pistola && i != null && i >= desde.getTime() && i < hasta.getTime() && /camilo/i.test(String(c.terminal ?? 'Camilo'));
-  });
+  const sgdc = await delTurno(
+    (cargasSgdc ?? []).filter((c) => c.pistola && /camilo/i.test(String(c.terminal ?? 'Camilo'))),
+    (c) => aMs(c.inicio), ctx);
   const porPpu = new Map();
   for (const c of sgdc) {
     const k = norma(c.ppu);
