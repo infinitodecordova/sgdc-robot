@@ -16,7 +16,7 @@
 // `por == request.auth.uid` y supervisor() (hay prueba en test_reglas). Aun así se valida el formato y se rechazan uid reservados.
 // Topes: al escribir se reconstruye el mapa completo sin los uid sin marcas de las últimas 24 h y con máx. 50 claves.
 // El log es público: solo acción + resultado + motivo fijo, nunca patentes ni nombres.
-import { aplicarDudaEnTurno } from './dudas_turno.mjs';
+import { aplicarDudaEnTurno, cuadraConDudas } from './dudas_turno.mjs';
 
 export const EDAD_MAXIMA_MS = 30 * 60000;
 export const MAX_POR_HORA = 30; // por persona
@@ -88,7 +88,7 @@ export async function atenderPedidoDuda(bd, ref, datos, c) {
     const aviso = r.pendientes === 0 && t.dia && t.turno ? await tx.get(refAviso) : null;
     tx.update(refTurno, {
       buses: r.buses,
-      verificacion: { ...t.verificacion, dudas: r.dudas },
+      verificacion: { ...t.verificacion, dudas: r.dudas, cuadra: cuadraConDudas(t.verificacion.cuadra, r.dudas, c.marca()) },
       editadoPor: correo,
       editadoPorNombre: nombre,
       editadoEn: c.marca(),

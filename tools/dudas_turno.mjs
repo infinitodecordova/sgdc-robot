@@ -237,3 +237,23 @@ export function aplicarDudaEnTurno(turno, clave, accion, quien, en) {
     detalle: `${ppu} ${NOMBRE_CAMPO[p.campo]} ${txt(esperado)} → ${txt(p.valor)} (${fuente})`,
   };
 }
+
+// --- Contador `verificacion.cuadra` a partir de las dudas ---
+// Regla (08-12): con `verificacion.dudas`, cuadra.pendientes = dudas con estado 'pendiente' y cuadra.ok = (pendientes == 0).
+
+/// Cuántas dudas siguen pendientes (sin estado = pendiente).
+export const dudasPendientes = (dudas) => (Array.isArray(dudas) ? dudas : []).filter((d) => (d?.estado ?? 'pendiente') === 'pendiente').length;
+
+/// `verificacion.cuadra` nuevo: conserva las otras claves, recalcula ok/pendientes desde las dudas y pone `en`.
+export function cuadraConDudas(cuadra, dudas, en) {
+  const pendientes = dudasPendientes(dudas);
+  return { ...(cuadra && typeof cuadra === 'object' ? cuadra : {}), ok: pendientes === 0, pendientes, en };
+}
+
+/// ¿El contador guardado no calza con las dudas? Solo si el turno tiene `dudas` y ya tiene `cuadra` (si Cuadra aún no juzgó, no se inventa).
+export function contadorDesfasado(verificacion) {
+  const c = verificacion?.cuadra;
+  if (!Array.isArray(verificacion?.dudas) || !c || typeof c !== 'object') return false;
+  const pendientes = dudasPendientes(verificacion.dudas);
+  return c.pendientes !== pendientes || c.ok !== (pendientes === 0);
+}

@@ -41,7 +41,7 @@ import { cambiosTaller, chile, estadoTaller, inicioRealMs, reasignarReservas } f
 import { ventana } from './cierre_automatico.mjs';
 import { correccionDe } from './propuestas.mjs';
 import { pendientesDeTurnoCerrado } from './cuadra.mjs';
-import { igual, anotadoDe, cargaDeCargador, cargaDeSgdc, dudaRevision, dudasDeCuadra, mezclarDudas, resolverLasQueYaCuadran } from './dudas_turno.mjs';
+import { contadorDesfasado, cuadraConDudas, igual, anotadoDe, cargaDeCargador, cargaDeSgdc, dudaRevision, dudasDeCuadra, mezclarDudas, resolverLasQueYaCuadran } from './dudas_turno.mjs';
 import { anotarAperturas, calzaFinal, cargasDhemaxEntre, emparejar, finalDudoso, hayDhemax, paraFirestore, PISTOLAS, textoCarga } from './dhemax_cruce.mjs';
 
 // Sin hora de cierre (no pasa con turnos cerrados): el SGDC tiene que llegar 20 min después del fin de la ventana.
@@ -756,6 +756,11 @@ export async function revisarTurnos(db, cargas, datosSgdc, { probar = false, des
   }
   if (!probar) {
     try {
+      await corregirContadoresDudas(db, s.docs.map((x) => ({ id: x.id, t: x.data() })));
+    } catch (e) {
+      console.log(`Revisión de turnos: no se pudieron corregir los contadores de dudas (${e.message}).`);
+    }
+    try {
       await refrescarDudas(db, s.docs.map((x) => ({ id: x.id, t: x.data() })), cargas, datosSgdc, { ahora });
     } catch (e) {
       console.log(`Revisión de turnos: no se pudieron refrescar las dudas (${e.message}).`);
@@ -782,6 +787,29 @@ export function necesitaRefresco(t, ahora = new Date(), ultimo = null) {
   const juzgado = aFecha(v.cuadra?.en)?.getTime?.() ?? null;
   if (juzgado != null && ahora.getTime() - juzgado < REFRESCO_MIN * 60000) return false;
   return v.dudas.some((d) => d.estado === 'pendiente' && d.fuente === 'cuadra');
+}
+
+/// Si un turno con `dudas` tiene `cuadra.pendientes/ok` que no calzan con ellas (alguien resolvió dudas y el contador quedó
+/// viejo), corrige solo ese contador (sin rejuzgar con Cuadra). Usa los turnos que la pasada ya leyó: 0 lecturas extra; por
+/// turno que no calza, 1 lectura + 1 escritura en transacción (solo si sigue sin calzar). Devuelve cuántos corrigió.
+/// @param docs [{ id, t }] turnos de la pasada
+export async function corregirContadoresDudas(db, docs, { marca = () => FieldValue.serverTimestamp() } = {}) {
+  let n = 0;
+  for (const { id, t } of docs) {
+    if (!t || t.anulado === true || !contadorDesfasado(t.verificacion)) continue;
+    const ref = db.collection('turnos').doc(id);
+    const escribio = await db.runTransaction(async (tx) => {
+      const vivo = (await tx.get(ref)).data();
+      if (!vivo || vivo.anulado === true || !contadorDesfasado(vivo.verificacion)) return false;
+      tx.update(ref, { 'verificacion.cuadra': cuadraConDudas(vivo.verificacion.cuadra, vivo.verificacion.dudas, marca()) });
+      return true;
+    });
+    if (escribio) {
+      n++;
+      console.log(`Revisión de turnos: contador de dudas de ${id} corregido.`);
+    }
+  }
+  return n;
 }
 
 /// Calcula el cambio de `verificacion` (puro): mezcla las dudas guardadas con el juicio nuevo de Cuadra y cuenta las
