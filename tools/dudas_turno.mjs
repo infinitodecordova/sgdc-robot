@@ -9,6 +9,8 @@
 //     estado: 'pendiente'|'aplicada'|'bien'|'robot', (aplicada/bien las pone una persona desde la app) en? }
 // El robot nunca cambia una duda 'aplicada' o 'bien'; una de Cuadra que deja de venir pasa a 'robot' (se arregló sola).
 
+import { PISTOLAS } from './dhemax_cruce.mjs';
+
 export const MAX_DUDAS = 20;
 export const CAMPOS = ['pctFinal', 'pctInicial', 'pistola', 'carga', 'otro'];
 
@@ -182,4 +184,56 @@ export function resolverLasQueYaCuadran(dudas, buses, en = null) {
     return { ...d, estado: 'robot', ...(en != null ? { en } : {}) };
   });
   return cambio ? r : dudas;
+}
+
+// --- Aplicar una duda desde un pedido (supervisor): mismas reglas que lib/data/dudas_turno.dart ---
+
+const CAMPO_BUS = { pctFinal: 'pctFinal', pctInicial: 'pctInicial', pistola: 'coordenada' };
+const CLAVE_ANOTADO = { pctFinal: 'sf', pctInicial: 'si', pistola: 'pistola' };
+const NOMBRE_CAMPO = { pctFinal: '% final', pctInicial: '% inicial', pistola: 'pistola' };
+const txt = (v) => (typeof v === 'number' ? String(Math.round(v * 10) / 10).replace('.', ',') : String(v ?? '—'));
+
+/// Resuelve una duda de `turno` ({buses, verificacion.dudas}) sin tocar el original. `accion` 'aplicar' (usar lo que propone)
+/// o 'bien' (dejar como está); `quien` {uid, nombre}; `en` = hora que se anota en la duda.
+/// Devuelve {buses, dudas, detalle, ppu, pendientes} o {error: 'motivo para el usuario'}.
+export function aplicarDudaEnTurno(turno, clave, accion, quien, en) {
+  if (accion !== 'aplicar' && accion !== 'bien') return { error: 'Acción no válida.' };
+  const dudas = (turno?.verificacion?.dudas ?? []).map((d) => ({ ...d }));
+  const buses = (turno?.buses ?? []).map((b) => ({ ...b }));
+  const i = dudas.findIndex((d) => d.clave === clave);
+  if (i < 0) return { error: 'Esa duda ya no está en el turno.' };
+  const duda = dudas[i];
+  if ((duda.estado ?? 'pendiente') !== 'pendiente') return { error: 'Esa duda ya estaba resuelta.' };
+  const ppu = duda.ppu ? String(duda.ppu) : String(duda.clave);
+  const marcada = (estado) => ({ ...duda, estado, por: quien.uid, porNombre: quien.nombre, en });
+  const pendientes = () => dudas.filter((d, k) => k !== i && (d.estado ?? 'pendiente') === 'pendiente').length;
+  if (accion === 'bien') {
+    dudas[i] = marcada('bien');
+    const campo = duda.campo === 'carga' || duda.campo === 'otro' ? 'revisado' : NOMBRE_CAMPO[duda.campo] ?? 'revisado';
+    return { buses, dudas, detalle: `${ppu} ${campo}: dejado como estaba`, ppu, pendientes: pendientes() };
+  }
+  const p = duda.propone;
+  if (!p || typeof p !== 'object') return { error: 'Esta duda no trae una propuesta para aplicar.' };
+  const campoBus = CAMPO_BUS[p.campo];
+  const claveAn = CLAVE_ANOTADO[p.campo];
+  if (!campoBus || !claveAn) return { error: 'Esta propuesta no se puede aplicar aquí.' };
+  if (p.campo === 'pistola') {
+    if (typeof p.valor !== 'string' || !PISTOLAS.has(p.valor)) return { error: 'La pistola propuesta no es válida.' };
+  } else if (typeof p.valor !== 'number' || !(p.valor >= 0 && p.valor <= 100)) {
+    return { error: 'El porcentaje propuesto no es válido.' };
+  }
+  const b = duda.ppu ? buses.findIndex((x) => norma(x.ppu ?? x.id) === norma(duda.ppu)) : -1;
+  if (b < 0) return { error: 'No se encontró el bus en el turno.' };
+  const esperado = duda.anotado?.[claveAn] ?? null;
+  const actual = buses[b][campoBus] ?? null;
+  const calza = p.campo === 'pistola' ? String(actual ?? '') === String(esperado ?? '')
+    : (actual == null && esperado == null) || (typeof actual === 'number' && typeof esperado === 'number' && Math.abs(actual - esperado) <= 0.5);
+  if (!calza) return { error: 'Lo anotado ya cambió en el turno: no se aplicó. Revisa el dato actual.' };
+  buses[b][campoBus] = p.valor;
+  dudas[i] = marcada('aplicada');
+  const fuente = p.fuente === 'sgdc' ? 'SGDC' : 'cargador';
+  return {
+    buses, dudas, ppu, pendientes: pendientes(),
+    detalle: `${ppu} ${NOMBRE_CAMPO[p.campo]} ${txt(esperado)} → ${txt(p.valor)} (${fuente})`,
+  };
 }

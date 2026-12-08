@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { recorteSeguro } from './log_seguro.mjs';
 import { PEDIDOS, escucharPedidos } from './pedidos.mjs';
+import { escucharPedidoDuda } from './pedido_duda.mjs';
 import { iniciarSemaforoVivo, lineaSemaforoVivo } from './semaforo_vivo.mjs';
 import { leerFlota } from './flota_ppus.mjs';
 import { corridaActiva, lanzarWorkflow } from './github_respaldo.mjs';
@@ -727,6 +728,13 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
     ? await escucharPedidos(db, (nombre) => { atenderPedido(nombre); },
         { alError: (e, n) => console.warn(`No se pudo escuchar robot/${n}:`, e.message) })
     : () => {};
+  // Dudas del turno que resuelve un supervisor (robot/pedidoDuda): 1 documento; el supervisor ya no escribe en turnos.
+  let cerrarPedidoDuda = () => {};
+  try {
+    if (db) cerrarPedidoDuda = await escucharPedidoDuda(db);
+  } catch (e) {
+    console.warn('No se pudo escuchar robot/pedidoDuda:', e.message);
+  }
   // Semáforo en memoria: 1 listener (48 lecturas + 1 por cambio) en vez de get() de los 48 buses en cada revisión.
   try {
     semaforoVivo = db ? iniciarSemaforoVivo(db) : null;
@@ -801,6 +809,7 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
     await new Promise((ok) => setTimeout(ok, Math.max(0, espera)));
   }
   cerrarPedidos();
+  cerrarPedidoDuda();
   // La corrida termina con un corte de la sonda abierto: deja su última falla para que la siguiente lo acote bien.
   if (sondaSeg) await aplicarCorteSonda(sondaSeg.terminar(null, false)).catch(() => {});
   if (semaforoVivo) {
