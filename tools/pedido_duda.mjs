@@ -12,6 +12,9 @@
 // El correo de `editadoPor`/`resueltoPor` sale de Firebase Auth (`c.correoDe(uid)`, antes de la transacción; no es una lectura de
 // Firestore), no de usuarios/<uid>.email que el usuario puede editar; sin correo se rechaza.
 // Costo por pedido: ~4 lecturas (pedido, topes, usuario, turno; +1 aviso) y ~4 escrituras (turno, actividad, topes, pedido; +1 aviso).
+// `por` es el uid real de quien pidió: el robot confía en él porque las reglas (firestore.rules, `match /robot/pedidoDuda`) exigen
+// `por == request.auth.uid` y supervisor() (hay prueba en test_reglas). Aun así se valida el formato y se rechazan uid reservados.
+// Topes: al escribir se reconstruye el mapa completo sin los uid sin marcas de las últimas 24 h y con máx. 50 claves.
 // El log es público: solo acción + resultado + motivo fijo, nunca patentes ni nombres.
 import { aplicarDudaEnTurno } from './dudas_turno.mjs';
 
@@ -22,6 +25,9 @@ const SIETE_DIAS_MS = 7 * 24 * 3600000;
 const ACCIONES = ['aplicar', 'bien'];
 const ID_VALIDO = /^[A-Za-z0-9_-]{1,40}$/;
 const CLAVE_VALIDA = /^[^/]{1,40}$/;
+const UID_RESERVADOS = ['__proto__', 'constructor', 'prototype']; // pasan ID_VALIDO pero no pueden ser clave del mapa de topes
+const MAX_CLAVES_TOPES = 50;
+const DIA_MS = 24 * 3600000;
 
 const ms = (v) => {
   const n = v?.toMillis?.() ?? v?.toDate?.()?.getTime?.() ?? (v instanceof Date ? v.getTime() : v);
@@ -47,13 +53,16 @@ export async function atenderPedidoDuda(bd, ref, datos, c) {
     };
     if (ahora - fecha > EDAD_MAXIMA_MS) return cerrar('vencido', 'Pedido vencido: vuelve a intentarlo.');
     if (accion === '?' || typeof d.turnoId !== 'string' || !ID_VALIDO.test(d.turnoId)
-        || typeof d.clave !== 'string' || !CLAVE_VALIDA.test(d.clave) || typeof d.por !== 'string' || !ID_VALIDO.test(d.por)) {
+        || typeof d.clave !== 'string' || !CLAVE_VALIDA.test(d.clave) || typeof d.por !== 'string' || !ID_VALIDO.test(d.por)
+        || UID_RESERVADOS.includes(d.por)) { // `por` = uid real (lo garantizan las reglas); aquí solo se valida el formato
       return cerrar('rechazado', 'Datos no válidos.');
     }
     // Tope por persona, antes de leer usuario y turno: cuenta todo pedido atendido (ok o rechazado).
-    const porUsuario = topesDoc.data()?.porUsuario ?? {};
-    const mios = (porUsuario[d.por] ?? []).filter((x) => ahora - x < 24 * 3600000);
-    const topesNuevos = { porUsuario: { ...porUsuario, [d.por]: [...mios, ahora] } };
+    const guardado = topesDoc.data()?.porUsuario;
+    const porUsuario = guardado && typeof guardado === 'object' ? guardado : {};
+    const marcasDe = (uid) => (Object.hasOwn(porUsuario, uid) && Array.isArray(porUsuario[uid]) ? porUsuario[uid] : []);
+    const mios = marcasDe(d.por).filter((x) => Number.isFinite(x) && ahora - x < DIA_MS);
+    const topesNuevos = { porUsuario: reconstruirTopes(porUsuario, d.por, [...mios, ahora], ahora) };
     if (mios.filter((x) => ahora - x < 3600000).length >= MAX_POR_HORA || mios.length >= MAX_POR_DIA) {
       tx.set(refTopes, topesNuevos);
       return cerrar('rechazado', 'Demasiados pedidos seguidos: espera unos minutos.');
@@ -101,6 +110,23 @@ export async function atenderPedidoDuda(bd, ref, datos, c) {
   const motivo = decision.estado === 'ok' ? '' : ` (${motivoLog(decision.respuesta)})`;
   c.log(`Pedido de duda: ${decision.accion} → ${decision.estado}${motivo}`);
   return decision;
+}
+
+/// Mapa de topes nuevo: sin uid reservados ni sin marcas de las últimas 24 h, con las marcas de [uid] reemplazadas y máx. 50 claves
+/// (las de marca más reciente).
+function reconstruirTopes(porUsuario, uid, marcasUid, ahora) {
+  const filas = [];
+  for (const [k, v] of Object.entries(porUsuario)) {
+    if (k === uid || UID_RESERVADOS.includes(k) || !Array.isArray(v)) continue;
+    const marcas = v.filter((x) => Number.isFinite(x) && ahora - x < DIA_MS);
+    if (marcas.length) filas.push([k, marcas]);
+  }
+  filas.sort((a, b) => Math.max(...b[1]) - Math.max(...a[1]));
+  const resto = filas.slice(0, MAX_CLAVES_TOPES - 1); // 1 lugar para quien pide ahora
+  const nuevo = {};
+  for (const [k, v] of resto) nuevo[k] = v;
+  nuevo[uid] = marcasUid;
+  return nuevo;
 }
 
 /// Texto de la respuesta sin posibles patentes (las respuestas de rechazo son frases fijas; por si acaso se quitan códigos).
