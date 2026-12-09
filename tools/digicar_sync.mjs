@@ -24,7 +24,7 @@ import { leerFlota } from './flota_ppus.mjs';
 import { compararPosiciones, crearLectorSinoptico, textoComparacion } from './digicar_sinoptico.mjs';
 import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelDia } from './digicar_fallas.mjs';
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
-import { autoPieAndinoGps, autoPieAndinoRuta, autoQuitarOTGps, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
+import { autoPieAndinoGps, detectarApoyoSinoptico, autoPieAndinoRuta, autoQuitarOTGps, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
 import { calcularTramos, crearSeguimiento } from './ruta_apoyo.mjs';
 import { crearLectorPlanillon, rutaDelSinoptico, rutaFinal, ultimaSalida } from './ruta_planillon.mjs';
 import {
@@ -64,6 +64,11 @@ export const LUGARES = [
   { nombre: 'Taller Santa Cecilia', lat: -33.556244, lng: -70.576561, radio: 200, tipo: 'taller' },
   { nombre: 'Terminal San Carlos', lat: -33.589034870223834, lng: -70.54126717332171, radio: 300, tipo: 'terminal' },
   { nombre: 'Pie Andino', lat: -33.60321443100362, lng: -70.55378241397715, radio: 300, tipo: 'terminal' },
+  // Extremos de los apoyos F09/F12 (red.cl, 09-12). tipo 'apoyo': ni 'cabezal' (la app avisa "detenida en cabezal") ni 'taller'.
+  // Metro Elisa Correa es el cabezal del F13c y el extremo del F09: 'cabezal' para que salioDe + viaje medido sirvan al F13c que vuelve
+  // (un F09 que sale de ahí no queda "volviendo": `noVuelveDelLugar` en la app). No da OT Pie Andino.
+  { nombre: 'Metro Elisa Correa', lat: -33.57156, lng: -70.583485, radio: 300, tipo: 'cabezal' },
+  { nombre: 'Metro Pza. Puente Alto (F12)', lat: -33.609157, lng: -70.575086, radio: 300, tipo: 'apoyo' },
   { nombre: 'Cabezal Juanita', lat: -33.63569611936604, lng: -70.61039566169755, radio: 300, tipo: 'cabezal' },
   { nombre: 'Cabezal Campo de Deportes / Suárez Mujica', lat: -33.46025965727631, lng: -70.60977773917172, radio: 300, tipo: 'cabezal' },
   { nombre: 'Cabezal Providencia / Suecia', lat: -33.42067646471946, lng: -70.60782290455984, radio: 300, tipo: 'cabezal' },
@@ -691,7 +696,8 @@ export async function correrDigicarEnVivo({
   const vueltas = await iniciarVueltas(db);
   const estadoSanCarlos = nuevoEstadoSanCarlos(); // OT San Carlos por GPS: qué llegadas ya se procesaron
   const estadoVuelta = nuevoEstadoSanCarlos(); // quitar OT al volver a CH (>= 5 min en el terminal)
-  const estadoPieAndino = nuevoEstadoSanCarlos(); // OT Pie Andino (GPS y F09/F12): qué llegadas y tramos ya se procesaron
+  const estadoPieAndino = nuevoEstadoSanCarlos(); // OT Pie Andino (GPS, F09/F12 y Sinóptico): qué llegadas y tramos ya se procesaron
+  estadoPieAndino.sinop = new Map(); // racha del Sinóptico en apoyo por bus (2 lecturas distintas >= 3 min)
   // Salud de la batería y pastillas (digicar/salud): 1 lectura por corrida; se escribe como mucho 1 vez por hora.
   const salud = await iniciarSalud(db);
   let pasadaAnteriorMs = ms(guardado.actualizado) ?? 0; // hora de la pasada de `anterior` (para no medir con datos viejos)
@@ -792,7 +798,8 @@ export async function correrDigicarEnVivo({
       await autoPieAndinoGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoPieAndino });
       await autoQuitarOTGps(db, buses, { ahora: new Date(ahoraMs), estado: estadoVuelta }); // >= 5 min en CH con OT San Carlos/Pie Andino; nunca lanza
       try {
-        await autoPieAndinoRuta(db, detectados, { ahora: new Date(ahoraMs), estado: estadoPieAndino }); // reintenta también las pendientes (sin lecturas si no hay)
+        const porSinoptico = detectarApoyoSinoptico(sinopticoRuta, buses, { ahoraMs, memoria: estadoPieAndino.sinop }); // sin lecturas nuevas
+        await autoPieAndinoRuta(db, [...detectados, ...porSinoptico], { ahora: new Date(ahoraMs), estado: estadoPieAndino }); // reintenta también las pendientes (sin lecturas si no hay)
       } catch (e) {
         console.warn('F09/F12: falló la OT Pie Andino:', e.message);
       }

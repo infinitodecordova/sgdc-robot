@@ -32,6 +32,7 @@ export const TERMINAL_CH = 'U10-TCUV01'; // Camilo Henríquez
 /// Largos (km) por servicio + sentido ('T1040 I'), observados el 08-12. Lo aprendido se suma con max() (ver `aprenderLargo`).
 export const LARGOS_BASE = {
   'T1040 I': 15.11, 'T1040 R': 14.2, 'T1043 I': 17.12, 'T1043 R': 18.08, 'T1014 R': 17.94, 'T1096 R': 7.86,
+  'T1043 C0 I': 5.5, 'T1043 C0 R': 3.6, // F13c (F13 corto, red.cl 09-12): I = regreso Elisa Correa → CH, R = ida CH → Elisa Correa
 };
 const LARGO_MAX_KM = 30; // un kmRuta mayor no se aprende (dato raro)
 const AVANCE_KM = 0.5; // ruta.km que cambia ≥ 0,5 km deja escribir como "posición" cada 3 min
@@ -89,11 +90,17 @@ export function aprenderLargo(largos, serv, sent, km) {
   return largos[clave] ?? null;
 }
 
+/// Servicio de un codigoRutaConsola: 'T1043 00R' → 'T1043'; con variante, 'T1043 C0 00R' → 'T1043 C0' (F13c, largo propio).
+export function servDeCodigo(codigo) {
+  const toks = String(codigo ?? '').trim().split(/\s+/);
+  return /^C\d+$/i.test(toks[1] ?? '') ? `${toks[0]} ${toks[1].toUpperCase()}` : toks[0];
+}
+
 /// Avance de un bus a partir del bloque `out` de GetWhereIsTheBus (ya con lista blanca) → { serv, sent, km, largo, ubic } o null.
 /// FTS (T10TS) o km ≤ 0 sin "En Ruta": sin avance (km y largo null).
 export function rutaDesde(out, largos = LARGOS_BASE) {
   const codigo = String(out?.codigoRutaConsola ?? '').trim();
-  const serv = codigo.split(/\s+/)[0];
+  const serv = servDeCodigo(codigo);
   const ult = codigo.slice(-1).toUpperCase();
   if (!serv || codigo.length < 2 || (ult !== 'I' && ult !== 'R')) return null;
   const ubic = out.descripcionUbicacion ? String(out.descripcionUbicacion).trim() : null;
@@ -192,7 +199,7 @@ export async function leerSinoptico(cliente, flota, largos = {}) {
       const ult = cod.slice(-1).toUpperCase();
       if (out && (ult === 'I' || ult === 'R')) {
         const km = numero(out.kmRuta);
-        if (cod.split(/\s+/)[0].toUpperCase() !== 'T10TS') aprenderLargo(largos, cod.split(/\s+/)[0], ult, km);
+        if (servDeCodigo(cod).toUpperCase() !== 'T10TS') aprenderLargo(largos, servDeCodigo(cod), ult, km);
         b.ruta = rutaDesde(out, largos);
         if (b.ruta) rutaOk++;
       }

@@ -7,7 +7,8 @@
 // (encendido salvo `false`; se lee como máximo cada 10 min y solo si hay un candidato nuevo).
 // 3) Pie Andino (06-12): buses de apoyo que hacen F09/F12 (no salen en el planillón). Mismo efecto con lugar "Pie Andino"
 //    (campo propio `otPieAndino`, interruptor `config/autoOT.pieAndino`): GPS >= 10 min en el lugar fijo "Pie Andino", o ruta
-//    F09/F12 reconocida por >= 1 km seguido en tramos exclusivos (ruta_apoyo.mjs, la llama digicar_sync).
+//    F09/F12 reconocida por >= 1 km seguido en tramos exclusivos (ruta_apoyo.mjs, la llama digicar_sync), o (09-12) el Sinóptico fresco
+//    con servicio T1092/T1096 fuera de CH en 2 lecturas distintas separadas >= 3 min (`detectarApoyoSinoptico`, sin lecturas nuevas).
 // No pisa nada: solo pone OT si el bus no tiene condición (PT/AV/FS/OT quedan como están) y si nadie la cambió a mano
 // después de esa salida (`otSanCarlos` = salida por la que el robot ya lo puso: aunque lo quiten, no repite tras reiniciar). Volver lo saca "Quitar OT al cargar" (auto_ot.mjs), el admin o, desde el 07-12, "Quitar OT al volver a CH"
 // (`config/autoOT.alVolver`, encendido salvo `false`): salida real 1040-R/1043-R (F10/F13) posterior a la marca de la OT (planillon_sync) o
@@ -29,6 +30,8 @@ export const DESTINOS = {
   },
   pieAndino: {
     lugarGps: 'Pie Andino', lugar: 'Pie Andino', campo: 'otPieAndino', interruptor: 'pieAndino',
+    // Lugares fijos (tipo 'apoyo' en digicar_sync) donde el bus está en apoyo: el extremo F12 también cuenta (09-12); Metro Elisa Correa no: es también el cabezal del F13c.
+    lugaresGps: ['Pie Andino', 'Metro Pza. Puente Alto (F12)'],
     nombre: 'Robot Pie Andino', log: 'Auto Pie Andino', idGps: 'pa_gps',
   },
 };
@@ -105,14 +108,14 @@ export function debePonerOT(bus, realMs, destino = SC, { porRuta = false } = {})
 export function candidatosGps(buses, { ahoraMs = Date.now(), procesados = new Set(), destino = SC } = {}) {
   const r = [];
   for (const [p, b] of Object.entries(buses ?? {})) {
-    if (b?.aqui !== destino.lugarGps) continue;
+    if (!(destino.lugaresGps ?? [destino.lugarGps]).includes(b?.aqui)) continue;
     const desdeMs = ms(b.aquiDesde);
     if (desdeMs == null || ahoraMs - desdeMs < GPS_MIN_MS) continue;
     const ppu = ppuLimpia(p);
     if (!ppuValida(ppu)) continue;
     const id = `${ppu}_${destino.idGps}_${desdeMs}`;
     if (procesados.has(id)) continue;
-    r.push({ ppu, desdeMs, id, hora: horaChile(desdeMs) });
+    r.push({ ppu, desdeMs, id, hora: horaChile(desdeMs), lugar: b.aqui });
   }
   return r;
 }
@@ -225,7 +228,7 @@ export async function autoSanCarlosGps(db, buses, { ahora = new Date(), estado =
 export async function autoPieAndinoGps(db, buses, { ahora = new Date(), estado = nuevoEstado() } = {}) {
   const cands = candidatosGps(buses, { ahoraMs: ahora.getTime(), procesados: estado.procesados, destino: PA }).map((c) => ({
     ppu: c.ppu, desdeMs: c.desdeMs, id: c.id,
-    motivo: `GPS: en Pie Andino desde ${c.hora}`, log: `GPS desde ${c.hora}`,
+    motivo: `GPS: en ${c.lugar} desde ${c.hora}`, log: `GPS desde ${c.hora}`,
   }));
   return procesar(db, cands, ahora, estado, PA);
 }
@@ -238,9 +241,14 @@ export async function autoPieAndinoRuta(db, detecciones, { ahora = new Date(), e
   for (const d of detecciones ?? []) {
     const ppu = ppuLimpia(d.ppu);
     if (!ppuValida(ppu) || d.desdeMs == null) continue;
-    const id = `${ppu}_pa_${d.ruta}_${d.desdeMs}`;
+    const sinop = d.fuente === 'sinoptico';
+    const id = `${ppu}_pa_${sinop ? 'sinop_' : ''}${d.ruta}_${d.desdeMs}`;
     if (estado.procesados.has(id) || estado.pendientes.has(id)) continue;
-    estado.pendientes.set(id, { ppu, desdeMs: d.desdeMs, id, porRuta: true, motivo: `GPS: recorrió el tramo exclusivo de ${d.ruta} (>= 1 km)`, log: d.ruta });
+    estado.pendientes.set(id, {
+      ppu, desdeMs: d.desdeMs, id, porRuta: true,
+      motivo: sinop ? `Sinóptico: servicio de apoyo ${d.ruta} fuera de CH` : `GPS: recorrió el tramo exclusivo de ${d.ruta} (>= 1 km)`,
+      log: sinop ? `Sinóptico ${d.ruta}` : d.ruta,
+    });
   }
   for (const [id, c] of estado.pendientes) {
     if (estado.procesados.has(id) || ahora.getTime() - c.desdeMs > PENDIENTE_MAX_MS) estado.pendientes.delete(id);
@@ -248,6 +256,40 @@ export async function autoPieAndinoRuta(db, detecciones, { ahora = new Date(), e
   const n = await procesar(db, [...estado.pendientes.values()], ahora, estado, PA);
   for (const id of [...estado.pendientes.keys()]) if (estado.procesados.has(id)) estado.pendientes.delete(id);
   return n;
+}
+
+/// Servicios de apoyo del Sinóptico (T1092 = F12, T1096 = F09). Copia de ruta_planillon.mjs (que importa este módulo: sin ciclo).
+const SERV_APOYO_SINOPTICO = { T1092: 'F12', T1096: 'F09' };
+const SINOP_VIEJO_MS = 15 * MIN; // igual que el lector de digicar_sinoptico.mjs
+const SINOP_SEPARACION_MS = 3 * MIN; // dos lecturas distintas con >= 3 min entre ellas (no es un parpadeo)
+
+/// Apoyo F09/F12 según el Sinóptico fresco (`sinoptico` = campo de crearLectorSinoptico: { en, buses: { PPU: { serv } } }): el bus
+/// fuera del terminal CH (y no en taller) aparece con T1092/T1096 en 2 lecturas distintas (su `en`) separadas >= 3 min seguidas
+/// (un hueco > 15 min la reinicia). `buses` = estado de digicar_sync; `memoria` = Map propio del proceso (sin Firestore).
+/// → [{ ppu, ruta, desdeMs (primera lectura), fuente: 'sinoptico' }] para autoPieAndinoRuta. Nunca lanza.
+export function detectarApoyoSinoptico(sinoptico, buses, { ahoraMs = Date.now(), memoria = new Map() } = {}) {
+  const r = [];
+  try {
+    const enMs = ms(sinoptico?.en);
+    if (!sinoptico?.buses || enMs == null || ahoraMs - enMs > SINOP_VIEJO_MS) return r; // sin dato fresco no se decide ni se borra
+    for (const ppu of [...memoria.keys()]) {
+      const b = buses?.[ppu];
+      const ruta = SERV_APOYO_SINOPTICO[String(sinoptico.buses[ppu]?.serv ?? '').trim().toUpperCase()];
+      if (!ruta || !b || b.enTerminal === true || b.lugarTipo === 'taller') memoria.delete(ppu);
+    }
+    for (const [ppu0, s] of Object.entries(sinoptico.buses)) {
+      const ruta = SERV_APOYO_SINOPTICO[String(s?.serv ?? '').trim().toUpperCase()];
+      const b = buses?.[ppu0];
+      const ppu = ppuLimpia(ppu0);
+      if (!ruta || !ppuValida(ppu) || !b || b.enTerminal === true || b.lugarTipo === 'taller') continue;
+      let m = memoria.get(ppu0);
+      if (!m || m.ruta !== ruta || enMs - m.ultimaEn > SINOP_VIEJO_MS) m = { ruta, desdeMs: enMs, ultimaEn: enMs };
+      else if (enMs > m.ultimaEn) m.ultimaEn = enMs;
+      memoria.set(ppu0, m);
+      if (m.ultimaEn - m.desdeMs >= SINOP_SEPARACION_MS) r.push({ ppu, ruta, desdeMs: m.desdeMs, fuente: 'sinoptico' });
+    }
+  } catch { /* nunca tumba la pasada */ }
+  return r;
 }
 
 // ------------------------------------------------------------ Quitar la OT al volver a CH (07-12)
@@ -281,19 +323,19 @@ export function debeQuitarOT(bus, eventoMs) {
   return marca != null && eventoMs != null && eventoMs > marca;
 }
 
-/// Salidas 1040-R / 1043-R (F10/F13, y -FTS) con hora real, de la última hora y aún no procesadas: el bus salió de CH.
+/// Salidas 1040-R / 1043-R / 1043C-R (F10/F13/F13c, y -FTS) con hora real, de la última hora y aún no procesadas: el bus salió de CH.
 /// Cuentan también las que el ICR sacó ya cumplidas (`fuera`) si tienen hora real. [{ ppu, servicio, real, realMs, id, ruta }].
 export function candidatosVolverSalida(salidas, { ahora = new Date(), dia = diaChile(ahora), procesados = new Set() } = {}) {
   const r = [];
   for (const s of Object.values(salidas ?? {})) {
-    if (!/^10(40|43)-R(-|$)/.test(String(s.servicio)) || !s.real || !s.ppu) continue;
+    if (!/^10(40|43C?)-R(-|$)/.test(String(s.servicio)) || !s.real || !s.ppu) continue;
     const ppu = ppuLimpia(s.ppu);
     if (!ppuValida(ppu)) continue;
     const id = `${ppu}_v_${s.real}`;
     if (procesados.has(id)) continue;
     const realMs = s.realMs ?? msDeHoraChile(dia, s.real);
     if (realMs == null || ahora.getTime() - realMs > VOLVER_SALIDA_MAX_MS || realMs > ahora.getTime() + 5 * MIN) continue;
-    r.push({ ppu, servicio: s.servicio, real: s.real, realMs, id, ruta: String(s.servicio).startsWith('1043') ? 'F13' : 'F10' });
+    r.push({ ppu, servicio: s.servicio, real: s.real, realMs, id, ruta: String(s.servicio).startsWith('1043C') ? 'F13c' : String(s.servicio).startsWith('1043') ? 'F13' : 'F10' });
   }
   return r;
 }

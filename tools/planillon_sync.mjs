@@ -428,7 +428,7 @@ export async function correrPlanillon({
     if (ok && escribe) {
       const n114 = await autoSanCarlos(db, salidas, { dia, estado: estadoSanCarlos });
       if (n114) notas.push(`OT San Carlos a ${n114} bus${n114 === 1 ? '' : 'es'}`);
-      // Salió en F10/F13 (1040-R/1043-R) con la OT San Carlos/Pie Andino puesta antes → volvió: se quita (config/autoOT.alVolver)
+      // Salió en F10/F13/F13c (1040-R/1043-R/1043C-R) con la OT San Carlos/Pie Andino puesta antes → volvió: se quita (config/autoOT.alVolver)
       const nVuelta = await autoQuitarOTSalida(db, salidas, { dia, estado: estadoVuelta });
       if (nVuelta) notas.push(`sin OT a ${nVuelta} bus${nVuelta === 1 ? '' : 'es'} (volvieron a CH)`);
     }

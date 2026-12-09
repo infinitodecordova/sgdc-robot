@@ -15,17 +15,17 @@ import { recorteSeguro } from './log_seguro.mjs';
 
 
 export const BASE = 'http://200.55.219.100:8090';
-// Sentido R: del terminal al cabezal (la salida del bus desde aquí). Sentido I: del cabezal al terminal (viene de vuelta).
+// 1043C = F13c (F13 corto a Metro Elisa Correa, 09-12). Sentido R: del terminal al cabezal (la salida del bus desde aquí). Sentido I: del cabezal al terminal (viene de vuelta).
 // Respaldo si ConfiguracionCtr (desencripta) no responde; lo normal es pedirlos con servicios().
 export const SERVICIOS_R = [
-  '1040-R', '1040-R-FTS', '1043-R', '1043-R-FTS', '1014-R', '1014-R-FTS', '1004-R', '1004-R-FTS',
+  '1040-R', '1040-R-FTS', '1043-R', '1043-R-FTS', '1043C-R', '1043C-R-FTS', '1014-R', '1014-R-FTS', '1004-R', '1004-R-FTS',
 ];
 export const SERVICIOS_I = [
-  '1040-I', '1040-I-FTS', '1043-I', '1043-I-FTS', '1014-I', '1014-I-FTS', '1004-I', '1004-I-FTS',
+  '1040-I', '1040-I-FTS', '1043-I', '1043-I-FTS', '1043C-I', '1043C-I-FTS', '1014-I', '1014-I-FTS', '1004-I', '1004-I-FTS',
 ];
 export const SERVICIOS = SERVICIOS_R;
 /// Lo que va en la URL de la página (despacho-planillon.html?id=…) para cada sentido.
-export const CAMPO_SERVICIOS = { R: '1040-R,1043-R,1014-R,1004-R', I: '1040-I,1043-I,1014-I,1004-I' };
+export const CAMPO_SERVICIOS = { R: '1040-R,1043-R,1043C-R,1014-R,1004-R', I: '1040-I,1043-I,1043C-I,1014-I,1004-I' };
 
 /// 'R' o 'I' según el servicio ("1040-I-FTS" → 'I').
 export const sentidoDe = (servicio) => (/-I(-|$)/.test(String(servicio)) ? 'I' : 'R');

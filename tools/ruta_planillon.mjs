@@ -15,10 +15,12 @@ const VIGENCIA_ULTIMA_MS = 12 * 60 * MIN;
 
 const ms = (t) => (t?.toMillis ? t.toMillis() : t instanceof Date ? t.getTime() : typeof t === 'number' ? t : null);
 
-/// "1040-R" → F10, 1043 → F13, 1014 → 114, 1004 → 104; null con FTS o desconocido.
+/// "1040-R" → F10, 1043 → F13, 1014 → 114, 1004 → 104; null con FTS o desconocido. "1043C…" / "1043-C…" = F13c (F13 corto, 09-12;
+/// el código del ICR no se conoce: solo se reconoce si aparece).
 export function rutaDeServicio(servicio) {
   const s = String(servicio ?? '').toUpperCase();
   if (!s || s.includes('FTS')) return null;
+  if (/^1043-?C/.test(s)) return 'F13c';
   if (s.startsWith('1040')) return 'F10';
   if (s.startsWith('1043')) return 'F13';
   if (s.startsWith('1014')) return '114';
@@ -26,9 +28,15 @@ export function rutaDeServicio(servicio) {
   return null;
 }
 
-/// Servicio del Sinóptico → etiqueta de ruta de la app (08-12). Otros servicios (T1096, T1031…) no tienen mapeo.
-export const RUTA_DE_SERV_SINOPTICO = { T1040: 'F10', T1043: 'F13', T1014: '114', T1004: '104', T10TS: 'FTS' };
-export const rutaDeSinoptico = (serv) => RUTA_DE_SERV_SINOPTICO[String(serv ?? '').trim().toUpperCase()] ?? null;
+/// Servicio del Sinóptico → etiqueta de ruta de la app (08-12). T1092 = F12 y T1096 = F09 son apoyos a Pie Andino (usuario, 09-12):
+/// su R/I es el de su propio recorrido (retorno/ida de Pie Andino) y no dice nada de CH: no se traduce a sentido. En F10/F13/104 el
+/// estándar va al revés respecto de CH (R sale hacia el cabezal, I llega al terminal): así se interpreta en el resto del código. Otros servicios (T1031…) no tienen mapeo.
+/// 'T1043 C0' = F13c (F13 corto, Metro Elisa Correa ↔ CH; 09-12): se prueba el código completo y, si no está, el primer token.
+export const RUTA_DE_SERV_SINOPTICO = { T1040: 'F10', T1043: 'F13', 'T1043 C0': 'F13c', T1014: '114', T1004: '104', T10TS: 'FTS', T1092: 'F12', T1096: 'F09' };
+export const rutaDeSinoptico = (serv) => {
+  const cod = String(serv ?? '').trim().toUpperCase().replace(/^(T\d+)\s*(C\d+)$/, '$1 $2').replace(/\s+/g, ' ');
+  return RUTA_DE_SERV_SINOPTICO[cod] ?? RUTA_DE_SERV_SINOPTICO[cod.split(' ')[0]] ?? null;
+};
 
 /// Dato del Sinóptico que puede decidir la ruta del bus: { ruta, sentido } o null. `sinoptico` = campo de crearLectorSinoptico
 /// (null si falta o está viejo > 15 min). Un bus en el terminal o en taller no se toca. sent I = vuelve a CH ('ida'), R = sale ('regreso').
@@ -37,6 +45,7 @@ export function rutaDelSinoptico(bus, sinoptico, ppu) {
   const s = sinoptico.buses[ppu];
   const ruta = rutaDeSinoptico(s?.serv);
   if (!ruta) return null;
+  if (RUTAS_APOYO.includes(ruta)) return { ruta, sentido: null }; // apoyo: R/I no es hacia/desde CH
   return { ruta, sentido: s.sent === 'I' ? 'ida' : s.sent === 'R' ? 'regreso' : null };
 }
 
@@ -67,6 +76,10 @@ export function ultimaSalida(planillon, ppu, ahoraMs = Date.now()) {
 export function rutaFinal({ recorrido, anterior, salida, sinop, apoyo, ahoraMs, hasta }) {
   if (apoyo) return { ruta: apoyo.ruta, sentido: apoyo.sentido ?? null, hasta: hasta() };
   const vigente = anterior?.ruta && ms(anterior.hasta) > ahoraMs - VIGENCIA_ULTIMA_MS ? anterior : null;
+  // Sinóptico en un servicio de apoyo (T1092 = F12, T1096 = F09): gana al planillón y al GPS; sentido de la vigente si es la misma ruta.
+  if (sinop && RUTAS_APOYO.includes(sinop.ruta)) {
+    return { ruta: sinop.ruta, sentido: vigente?.ruta === sinop.ruta ? vigente.sentido ?? null : null, hasta: hasta(), fuente: 'sinoptico' };
+  }
   // F09/F12 ya confirmada después de la última salida del planillón: gana (el GPS por calles compartidas no la pisa).
   if (vigente && RUTAS_APOYO.includes(vigente.ruta) && (salida ? ms(vigente.hasta) > salida.realMs : recorrido?.confirmado !== true)) return vigente;
   const dePlanillon = () => {
