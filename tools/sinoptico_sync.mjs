@@ -9,11 +9,13 @@
 //   node sinoptico_sync.mjs                        una pasada suelta
 //   node sinoptico_sync.mjs --probar               no escribe en Firestore, solo log
 //
-// Cada pasada: 1 GetBusesEnTerminal + 1 GetDetalleBusesXOperador (~366 buses), filtrados a nuestras PPU.
-// Escribe sinoptico/flota { buses, faltan, ok, actualizado, control }:
+// Cada pasada: 1 GetBusesEnTerminal + 1 GetDetalleBusesXOperador (~366 buses), filtrados a nuestras PPU; después, en serie,
+// 1 GetWhereIsTheBus por cada bus nuestro FUERA de CH que transmite (sinTxMin < 15): `ruta` = { serv, sent, km, largo, ubic }
+// (sent R = sale de CH, I = vuelve; km = recorridos; largo = largo del servicio+sentido, base + aprendido). ~30 llamadas.
+// Escribe sinoptico/flota { buses, faltan, largos, ok, actualizado, control }:
 //  - al tiro (máx. 1 cada 3 min) si cambia algo relevante (servicio, enCH, terminal, ultimoPunto, detenido,
-//    fueraRecorrido, o sinTxMin cruza 15 min);
-//  - si solo cambian posición/velocidad, máx. cada 15 min; control cada 15 min aunque no cambie nada.
+//    fueraRecorrido, ruta.serv/sent, o sinTxMin cruza 15 min);
+//  - si solo cambian posición/velocidad, máx. cada 15 min (cada 3 min si algún ruta.km cambió ≥ 0,5 km); control cada 15 min.
 // Si una pasada falla 2 veces seguidas (no login): ok:false + error corto (máx. 1 vez cada 15 min). No escribe en
 // `errores`. Con 3 logins rechazados seguidos: pausa de 1 h (pausa_login.mjs, robot 'sinoptico').
 
@@ -26,6 +28,14 @@ import { recorteSeguro } from './log_seguro.mjs';
 
 export const ID_OPERADOR = '3615'; // U10 - STU US3 (el de CH)
 export const TERMINAL_CH = 'U10-TCUV01'; // Camilo Henríquez
+
+/// Largos (km) por servicio + sentido ('T1040 I'), observados el 08-12. Lo aprendido se suma con max() (ver `aprenderLargo`).
+export const LARGOS_BASE = {
+  'T1040 I': 15.11, 'T1040 R': 14.2, 'T1043 I': 17.12, 'T1043 R': 18.08, 'T1014 R': 17.94, 'T1096 R': 7.86,
+};
+const LARGO_MAX_KM = 30; // un kmRuta mayor no se aprende (dato raro)
+const AVANCE_KM = 0.5; // ruta.km que cambia ≥ 0,5 km deja escribir como "posición" cada 3 min
+const RUTA_FALLAS_SEGUIDAS = 3; // si fallan 3 seguidas en una pasada, se deja de pedir el resto
 
 const ESCRITURA_MIN_MS = 3 * 60 * 1000 - 10000; // máx. 1 escritura cada ~3 min (10 s de holgura)
 const CONTROL_MS = 15 * 60 * 1000; // control y cambios solo de posición
@@ -70,6 +80,29 @@ export function armarFlota(detalle, enTerminal, flota) {
   return { buses, faltan };
 }
 
+/// Largo de un servicio+sentido: max(base, lo aprendido, kmRuta visto ≤ 30). Modifica `largos` y devuelve el valor (o null).
+export function aprenderLargo(largos, serv, sent, km) {
+  const clave = `${serv} ${sent}`;
+  let v = Math.max(LARGOS_BASE[clave] ?? 0, largos[clave] ?? 0);
+  if (km != null && km > 0 && km <= LARGO_MAX_KM) v = Math.max(v, km);
+  if (v > 0) largos[clave] = Math.round(v * 100) / 100;
+  return largos[clave] ?? null;
+}
+
+/// Avance de un bus a partir del bloque `out` de GetWhereIsTheBus (ya con lista blanca) → { serv, sent, km, largo, ubic } o null.
+/// FTS (T10TS) o km ≤ 0 sin "En Ruta": sin avance (km y largo null).
+export function rutaDesde(out, largos = LARGOS_BASE) {
+  const codigo = String(out?.codigoRutaConsola ?? '').trim();
+  const serv = codigo.split(/\s+/)[0];
+  const ult = codigo.slice(-1).toUpperCase();
+  if (!serv || codigo.length < 2 || (ult !== 'I' && ult !== 'R')) return null;
+  const ubic = out.descripcionUbicacion ? String(out.descripcionUbicacion).trim() : null;
+  const km = numero(out.kmRuta);
+  const sinAvance = serv.toUpperCase() === 'T10TS' || km == null || (km <= 0 && ubic !== 'En Ruta');
+  if (sinAvance) return { serv, sent: ult, km: null, largo: null, ubic };
+  return { serv, sent: ult, km: redondear(km, 2), largo: largos?.[`${serv} ${ult}`] ?? null, ubic };
+}
+
 const cruza = (a, b) => (a != null && a >= SIN_TX_UMBRAL_MIN) !== (b != null && b >= SIN_TX_UMBRAL_MIN);
 
 /// ¿Cambió algo relevante entre dos mapas { PPU: resumen }? servicio, enCH, terminal, ultimoPunto, detenido,
@@ -84,16 +117,28 @@ export function cambioRelevante(antes, despues) {
     if (!x || !y) return true;
     if (x.servicio !== y.servicio || x.enCH !== y.enCH || x.terminal !== y.terminal || x.ultimoPunto !== y.ultimoPunto ||
         x.detenido !== y.detenido || x.fueraRecorrido !== y.fueraRecorrido || cruza(x.sinTxMin, y.sinTxMin)) return true;
+    if ((x.ruta?.serv ?? null) !== (y.ruta?.serv ?? null) || (x.ruta?.sent ?? null) !== (y.ruta?.sent ?? null)) return true;
   }
   return false;
 }
 
-/// ¿Cambió solo posición/velocidad (lat, lng, vel)?
+/// ¿Algún ruta.km cambió ≥ `minKm` (o apareció/desapareció) respecto de lo escrito? Para que la barra avance.
+export function cambioKmRuta(antes, despues, minKm = AVANCE_KM) {
+  const a = antes ?? {};
+  for (const [p, y] of Object.entries(despues ?? {})) {
+    const k0 = a[p]?.ruta?.km ?? null;
+    const k1 = y?.ruta?.km ?? null;
+    if ((k0 == null) !== (k1 == null) || (k0 != null && Math.abs(k1 - k0) >= minKm)) return true;
+  }
+  return false;
+}
+
+/// ¿Cambió solo posición/velocidad (lat, lng, vel) o ruta.km?
 export function cambioPosicion(antes, despues) {
   const a = antes ?? {};
   for (const [p, y] of Object.entries(despues ?? {})) {
     const x = a[p];
-    if (x && (x.lat !== y.lat || x.lng !== y.lng || x.vel !== y.vel)) return true;
+    if (x && (x.lat !== y.lat || x.lng !== y.lng || x.vel !== y.vel || (x.ruta?.km ?? null) !== (y.ruta?.km ?? null))) return true;
   }
   return false;
 }
@@ -111,22 +156,62 @@ export function contarCambios(antes, despues) {
 export function motivoEscritura(antes, despues, desdeMs) {
   if (antes == null) return 'primera';
   if (cambioRelevante(antes, despues) && desdeMs >= ESCRITURA_MIN_MS) return 'cambio';
+  if (desdeMs >= ESCRITURA_MIN_MS && cambioKmRuta(antes, despues)) return 'posición';
   if (desdeMs >= CONTROL_MS) return cambioPosicion(antes, despues) ? 'posición' : 'control';
   return null;
 }
 
 /// Documento de Firestore (gpsEn como Timestamp).
-function aDocumento(buses, faltan, FS) {
+function aDocumento(buses, faltan, largos, FS) {
   const out = {};
   for (const [p, b] of Object.entries(buses)) out[p] = { ...b, gpsEn: b.gpsEn == null ? null : FS.Timestamp.fromMillis(b.gpsEn) };
-  return { buses: out, faltan };
+  return { buses: out, faltan, largos };
 }
 
-/// Una pasada: 2 llamadas al Sinóptico. Devuelve { buses, faltan, total }.
-export async function leerSinoptico(cliente, flota) {
+/// Una pasada: 2 llamadas al Sinóptico + 1 GetWhereIsTheBus por bus nuestro fuera de CH que transmite (en serie).
+/// Una falla de un bus lo deja sin `ruta` (null) y no tumba la pasada (solo un login rechazado se relanza).
+/// Devuelve { buses, faltan, total, rutaOk, rutaIntentos }. `largos` se actualiza con lo aprendido.
+export async function leerSinoptico(cliente, flota, largos = {}) {
   const term = await cliente.busesEnTerminal(ID_OPERADOR);
   const det = await cliente.detalleBuses(ID_OPERADOR);
-  return { ...armarFlota(det.filas, term.filas, flota), total: det.filas.length };
+  const { buses, faltan } = armarFlota(det.filas, term.filas, flota);
+  const patentes = new Map(); // PPU → patente con guion, como la da el detalle
+  for (const d of det.filas) patentes.set(ppuClave(d.patenteBus), String(d.patenteBus ?? '').trim());
+  let rutaOk = 0;
+  let rutaIntentos = 0;
+  let seguidas = 0;
+  for (const [ppu, b] of Object.entries(buses)) {
+    b.ruta = null;
+    if (b.enCH || b.sinTxMin == null || b.sinTxMin >= SIN_TX_UMBRAL_MIN || !patentes.get(ppu)) continue;
+    if (seguidas >= RUTA_FALLAS_SEGUIDAS) continue;
+    rutaIntentos++;
+    try {
+      const out = await cliente.dondeEsta(patentes.get(ppu));
+      seguidas = 0;
+      const cod = String(out?.codigoRutaConsola ?? '').trim();
+      const ult = cod.slice(-1).toUpperCase();
+      if (out && (ult === 'I' || ult === 'R')) {
+        const km = numero(out.kmRuta);
+        if (cod.split(/\s+/)[0].toUpperCase() !== 'T10TS') aprenderLargo(largos, cod.split(/\s+/)[0], ult, km);
+        b.ruta = rutaDesde(out, largos);
+        if (b.ruta) rutaOk++;
+      }
+    } catch (e) {
+      if (e.login) throw e;
+      seguidas++;
+    }
+  }
+  return { buses, faltan, total: det.filas.length, rutaOk, rutaIntentos };
+}
+
+/// Mezcla lo aprendido que guardó Firestore con la base: max por clave; ignora basura.
+export function mezclarLargos(guardados) {
+  const out = {};
+  for (const [k, v] of Object.entries(guardados ?? {})) {
+    if (typeof v === 'number' && v > 0 && v <= LARGO_MAX_KM) out[k] = v;
+  }
+  for (const [k, v] of Object.entries(LARGOS_BASE)) out[k] = Math.max(out[k] ?? 0, v);
+  return out;
 }
 
 export async function correrSinoptico({
@@ -153,6 +238,14 @@ export async function correrSinoptico({
   }
   const cli = cliente ?? new ClienteSinoptico(usuario, clave);
 
+  let largos = mezclarLargos(null);
+  if (db) { // 1 lectura al inicio de la corrida (~cada 55 min): los largos aprendidos
+    try {
+      largos = mezclarLargos((await db.doc('sinoptico/flota').get()).data()?.largos);
+    } catch {
+      console.warn('Sinóptico: no se pudieron leer los largos guardados; se parte de la base.');
+    }
+  }
   let escritos = null; // buses de la última escritura
   let ultimaEscritura = 0;
   let ultimoError = 0;
@@ -164,7 +257,7 @@ export async function correrSinoptico({
     const t0 = Date.now();
     n++;
     try {
-      const { buses, faltan, total } = await leerSinoptico(cli, fl);
+      const { buses, faltan, total, rutaOk, rutaIntentos } = await leerSinoptico(cli, fl, largos);
       fallas = 0;
       rechazos = 0;
       const desde = Date.now() - ultimaEscritura;
@@ -172,10 +265,10 @@ export async function correrSinoptico({
       const cambios = contarCambios(escritos ?? {}, buses);
       const enCH = Object.values(buses).filter((b) => b.enCH).length;
       const resumen = `Sinóptico ${horaChile()}: ${Object.keys(buses).length}/${fl.size} buses, ${enCH} en CH, ` +
-        `${cambios} cambios${total ? '' : ' (el Sinóptico no trajo buses)'}`;
+        `ruta: ${rutaOk}/${rutaIntentos} buses, ${cambios} cambios${total ? '' : ' (el Sinóptico no trajo buses)'}`;
       if (motivo) {
         if (escribe) {
-          await ref.set({ ...aDocumento(buses, faltan, FS), ok: true, actualizado: FS.FieldValue.serverTimestamp(), control: motivo === 'control' });
+          await ref.set({ ...aDocumento(buses, faltan, largos, FS), ok: true, actualizado: FS.FieldValue.serverTimestamp(), control: motivo === 'control' });
           escrituras++;
         }
         escritos = buses;

@@ -21,6 +21,7 @@ import { recorteSeguro } from './log_seguro.mjs';
 import { Bitacora } from './bitacora.mjs';
 import { SerieDigicar } from './digicar_serie.mjs';
 import { leerFlota } from './flota_ppus.mjs';
+import { crearLectorSinoptico } from './digicar_sinoptico.mjs';
 import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelDia } from './digicar_fallas.mjs';
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
 import { autoPieAndinoGps, autoPieAndinoRuta, autoQuitarOTGps, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
@@ -540,8 +541,10 @@ export async function sincronizarDigicar({ db, dbToken = null, probar = false, f
   const rutas = await leerRutas(db, FieldValue);
   const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
   const n = Object.keys(buses).length;
+  const sinoptico = await crearLectorSinoptico(db)(); // nunca lanza; null si falta o está viejo
   batch.set(refFlota, {
-    buses, terminal, viajes, geocercaTerminal, rutasKm: kmRutas(rutas), actualizado: FieldValue.serverTimestamp(),
+    buses, terminal, viajes, geocercaTerminal, rutasKm: kmRutas(rutas), ...(sinoptico ? { sinoptico } : {}),
+    actualizado: FieldValue.serverTimestamp(),
   });
   if (terminal) {
     const dentro = Object.values(buses).filter((b) => b.enTerminal).length;
@@ -660,6 +663,7 @@ export async function correrDigicarEnVivo({
   }
   let apoyoAvisado = false;
   const leerPlanillon = crearLectorPlanillon(db); // planillon/hoy con caché de 10 min (ruta por planillón)
+  const leerSinoptico = crearLectorSinoptico(db); // sinoptico/flota con caché de 3 min (campo `sinoptico` de digicar/flota)
 
   let firmaImpEscrita = firmaImportante(guardado.buses);
   let firmaMenEscrita = firmaMenor(guardado.buses);
@@ -801,8 +805,10 @@ export async function correrDigicarEnVivo({
       const dentro = Object.values(buses).filter((b) => b.enTerminal).length;
       const resumen = `${mios.length} buses, ${dentro} en terminal · consulta ${demora} ms`;
       if (motivo) {
+        const sinoptico = await leerSinoptico(ahoraMs); // caché de 3 min, nunca lanza
         await refFlota.set({
-          buses, terminal, viajes, geocercaTerminal, rutasKm: kmRutas(rutas), actualizado: FieldValue.serverTimestamp(),
+          buses, terminal, viajes, geocercaTerminal, rutasKm: kmRutas(rutas), ...(sinoptico ? { sinoptico } : {}),
+          actualizado: FieldValue.serverTimestamp(),
         });
         escrituras++;
         ultimaEscritura = ahoraMs;

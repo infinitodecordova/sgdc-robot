@@ -20,6 +20,13 @@ export const SERVICIOS = {
     params: ['idOperador', 'userName'],
     campos: ['idBus', 'patenteBus', 'fechaGPS', 'nombreCortoTerminal', 'nombreServicioActual'],
   },
+  // InCodigoBus = patente CON guion (con idBus no trae nada). Los datos vienen en <out> (no en <item>) y returnStatus 0
+  // puede traer datos (bus en terminal): aquí no es error. Nunca patente ni mot_* en lo que se conserva.
+  GetWhereIsTheBus: {
+    params: ['InCodigoBus', 'userName'],
+    campos: ['codigoRutaConsola', 'kmRuta', 'descripcionUbicacion', 'nombreProximoPunto', 'distanciaProximoPunto', 'fechaConsulta'],
+    salida: 'out',
+  },
 };
 
 /// Error del cliente. tipo: 'login' (401/403), 'red' (red, timeout, 5xx), 'fault' (Fault SOAP), 'respuesta'.
@@ -66,7 +73,20 @@ export function parsearRespuesta(xml, nombre) {
     throw new ErrorSinoptico('fault', `El Sinóptico respondió un Fault${f ? `: ${f.slice(0, 60)}` : ''}`);
   }
   if (!new RegExp(`<${PREF}result[\\s>/]`, 'u').test(texto)) throw new ErrorSinoptico('respuesta', 'Respuesta sin <result>');
+  const def = SERVICIOS[nombre];
   const estado = etiqueta(texto, 'returnStatus');
+  if (def.salida === 'out') {
+    // Un solo bloque <out>; se ignora lo anidado en <rows> (servicios cercanos) y returnStatus 0 no es error.
+    const m = new RegExp(`<${PREF}${def.salida}(?:\\s[^>]*)?>([\\s\\S]*?)</${PREF}${def.salida}>`, 'u').exec(texto);
+    if (!m) return { numRows: 0, filas: [] };
+    const dentro = m[1].replace(new RegExp(`<${PREF}rows(?:\\s[^>]*)?>[\\s\\S]*?</${PREF}rows>`, 'gu'), '');
+    const fila = {};
+    for (const c of def.campos) {
+      const v = etiqueta(dentro, c);
+      if (v !== null) fila[c] = v;
+    }
+    return { numRows: Object.keys(fila).length ? 1 : 0, filas: Object.keys(fila).length ? [fila] : [] };
+  }
   if (estado !== null && estado !== '1') throw new ErrorSinoptico('respuesta', `returnStatus ${estado.slice(0, 10)}`);
   const permitidos = new Set(SERVICIOS[nombre].campos);
   const filas = [];
@@ -141,5 +161,11 @@ export class ClienteSinoptico {
 
   busesEnTerminal(idOperador, userName = this.usuario) {
     return this.llamar('GetBusesEnTerminal', { idOperador, userName });
+  }
+
+  /// Dónde va un bus: `patente` CON guion ('SRPJ-91'). → { codigoRutaConsola, kmRuta, … } o null si no trae datos.
+  async dondeEsta(patente, userName = this.usuario) {
+    const r = await this.llamar('GetWhereIsTheBus', { InCodigoBus: patente, userName });
+    return r.filas[0] ?? null;
   }
 }
