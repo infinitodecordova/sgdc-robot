@@ -69,7 +69,7 @@ export function rutaFinal({ recorrido, anterior, salida, sinop, apoyo, ahoraMs, 
   const vigente = anterior?.ruta && ms(anterior.hasta) > ahoraMs - VIGENCIA_ULTIMA_MS ? anterior : null;
   // F09/F12 ya confirmada después de la última salida del planillón: gana (el GPS por calles compartidas no la pisa).
   if (vigente && RUTAS_APOYO.includes(vigente.ruta) && (salida ? ms(vigente.hasta) > salida.realMs : recorrido?.confirmado !== true)) return vigente;
-  if (salida) {
+  const dePlanillon = () => {
     const enRuta = recorrido?.ruta === salida.ruta;
     const igual = vigente?.ruta === salida.ruta;
     return {
@@ -77,12 +77,16 @@ export function rutaFinal({ recorrido, anterior, salida, sinop, apoyo, ahoraMs, 
       sentido: enRuta ? recorrido.sentido ?? null : igual ? vigente.sentido ?? null : salida.sentido,
       hasta: enRuta || !igual ? hasta() : vigente.hasta, // en el terminal no se refresca: la app mira su vigencia de 3 h
     };
-  }
-  // Sinóptico fresco con servicio conocido: manda sobre el GPS (un FTS que vuelve por calles del F13 se ve igual en el GPS).
+  };
+  // Sinóptico con servicio real (F10/F13/114/104): manda sobre planillón y GPS (las salidas viejas no deben pisar el viaje actual).
+  // Sinóptico FTS no borra el servicio: sigue la salida del planillón (≤ 3 h) o la ruta real vigente mientras el bus vuelve; si no hay, FTS.
+  if (sinop && sinop.ruta !== 'FTS') return { ruta: sinop.ruta, sentido: sinop.sentido, hasta: hasta(), fuente: 'sinoptico' };
   if (sinop) {
-    const sentido = recorrido?.ruta === sinop.ruta ? recorrido.sentido ?? sinop.sentido : vigente?.ruta === sinop.ruta ? vigente.sentido ?? sinop.sentido : sinop.sentido;
-    return { ruta: sinop.ruta, sentido, hasta: hasta(), fuente: 'sinoptico' };
+    if (salida) return dePlanillon();
+    if (vigente && vigente.ruta !== 'FTS' && !RUTAS_APOYO.includes(vigente.ruta)) return { ...vigente, hasta: hasta() };
+    return { ruta: 'FTS', sentido: sinop.sentido, hasta: hasta(), fuente: 'sinoptico' };
   }
+  if (salida) return dePlanillon();
   if (recorrido?.ruta && (recorrido.confirmado !== false || !vigente || recorrido.ruta === vigente.ruta)) return { ruta: recorrido.ruta, sentido: recorrido.sentido ?? null, hasta: hasta() };
   return vigente;
 }
