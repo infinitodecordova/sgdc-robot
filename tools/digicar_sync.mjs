@@ -21,7 +21,7 @@ import { recorteSeguro } from './log_seguro.mjs';
 import { Bitacora } from './bitacora.mjs';
 import { SerieDigicar } from './digicar_serie.mjs';
 import { leerFlota } from './flota_ppus.mjs';
-import { crearLectorSinoptico } from './digicar_sinoptico.mjs';
+import { compararPosiciones, crearLectorSinoptico, textoComparacion } from './digicar_sinoptico.mjs';
 import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelDia } from './digicar_fallas.mjs';
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
 import { autoPieAndinoGps, autoPieAndinoRuta, autoQuitarOTGps, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
@@ -665,6 +665,7 @@ export async function correrDigicarEnVivo({
   const leerPlanillon = crearLectorPlanillon(db); // planillon/hoy con caché de 10 min (ruta por planillón)
   const leerSinoptico = crearLectorSinoptico(db); // sinoptico/flota con caché de 3 min (campo `sinoptico` de digicar/flota)
 
+  let ultimaComparacion = 0; // medición posición digiCAR vs Sinóptico: máx. 1 línea de log cada 15 min
   let firmaImpEscrita = firmaImportante(guardado.buses);
   let firmaMenEscrita = firmaMenor(guardado.buses);
   let ultimaEscritura = ms(guardado.actualizado) ?? 0;
@@ -758,6 +759,15 @@ export async function correrDigicarEnVivo({
       const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp, { sinoptico: sinopticoRuta });
       anterior = { buses, terminal, viajes, geocercaTerminal };
       const ahoraMs = Date.now();
+      if (ahoraMs - ultimaComparacion >= 15 * 60 * 1000) { // solo log, con el doc de la caché (sin lectura extra)
+        try {
+          const r = compararPosiciones(mios.filter((f) => !f.posInvalida), leerSinoptico.ultimoDoc(), ahoraMs);
+          if (r) {
+            console.log(textoComparacion(r));
+            ultimaComparacion = ahoraMs;
+          }
+        } catch { /* nunca tumba la pasada */ }
+      }
       pasadaAnteriorMs = ahoraMs;
       // F09/F12 (>= 1 km exclusivos) y planillón con salida real <= 3 h corrigen la ruta (ruta_planillon.mjs); antes de las vueltas.
       let detectados = [];

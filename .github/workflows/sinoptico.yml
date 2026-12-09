@@ -1,7 +1,7 @@
 # Sinóptico de SONDA: estado de nuestros buses (los del semáforo) según el sistema oficial de control de flota
-# (sinoptico/flota). MEDICIÓN: por ahora nadie lo lee. Solo lectura (lista cerrada de servicios, sin datos del conductor).
+# (sinoptico/flota). Lo leen digicar_sync (ruta de los buses) y la app (vía digicar/flota.sinoptico). Solo lectura (lista cerrada de servicios, sin datos del conductor).
 # Cada corrida hace una pasada cada 3 min durante ~55 min y encadena la siguiente. 24 h.
-# Sin respaldo del vigilante SGDC (todavía): depende del cron y del encadenado.
+# Lanzadores: cron, encadenado y respaldo del vigilante SGDC (ROBOTS_EN_VIVO, cada 4 min si no hay corrida).
 # Secretos: FIREBASE_SERVICE_ACCOUNT, SNPTC_USUARIO y SNPTC_CLAVE. Sin ellos no lee ni se encadena.
 # El repo es público: el log solo lleva conteos y estados (nunca patentes, coordenadas ni nombres).
 name: Sinóptico (flota SONDA)

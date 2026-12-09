@@ -614,7 +614,7 @@ function horaChileAhora() {
 
 // ------------------------------------------------------------ Respaldo: patio y digiCAR en vivo
 // El cron de GitHub se salta pasadas (el 13-11 el patio nocturno nunca arrancó). Cada 4 min el
-// vigilante pregunta a GitHub si marquesinas.yml, digicar.yml, planillon.yml y dhemax.yml tienen una corrida
+// vigilante pregunta a GitHub si marquesinas.yml, digicar.yml, planillon.yml, dhemax.yml y sinoptico.yml tienen una corrida
 // andando o en cola (cada uno en su horario); si no, la lanza. No toca Firestore.
 // Necesita GH_TOKEN y GITHUB_REPOSITORY.
 function hmChileAhora(d = new Date()) {
@@ -635,6 +635,8 @@ const ROBOTS_EN_VIVO = [
   ['digicar.yml', () => true], // 24/7 desde el 04-12 (solo el patio sigue en su horario)
   ['planillon.yml', () => true], // 24 h desde el 06-12 (servicio 1004 de madrugada)
   ['dhemax.yml', () => true], // todo el día (las cargas son de día y de noche)
+  // 24 h. Con pausa de login (pausa_login.mjs) la corrida queda "en curso" esperando la pausa, así que no se relanza.
+  ['sinoptico.yml', () => true],
 ];
 
 /// Lanza los robots en vivo que no estén corriendo ni en cola. Devuelve los que lanzó.
