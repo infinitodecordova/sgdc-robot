@@ -26,7 +26,7 @@ import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelD
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
 import { autoPieAndinoGps, autoPieAndinoRuta, autoQuitarOTGps, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
 import { calcularTramos, crearSeguimiento } from './ruta_apoyo.mjs';
-import { crearLectorPlanillon, rutaFinal, ultimaSalida } from './ruta_planillon.mjs';
+import { crearLectorPlanillon, rutaDelSinoptico, rutaFinal, ultimaSalida } from './ruta_planillon.mjs';
 import {
   CLAVES_SERIE, CLAVES_ATRIBUTO, leerExtra, ubicarEnTerminal, aprenderGeocerca, kmRutas, campoBateria, saludDeBus, SeguimientoSalud,
 } from './digicar_datos.mjs';
@@ -368,7 +368,7 @@ function previoDeRuta(bus, ahoraMs) {
   return { ruta: u.ruta, sentido: u.sentido };
 }
 
-export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, { ahoraMs = Date.now(), log = console.log } = {}) {
+export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, { ahoraMs = Date.now(), log = console.log, sinoptico = null } = {}) {
   // Centro del terminal: se recalcula cuando hay hartos buses juntos; si no, se usa el guardado.
   let terminal = buscarTerminal(mios);
   if (!terminal) terminal = anterior.terminal ?? null;
@@ -485,7 +485,7 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
   // no cambia la que ya había (07-12). El planillón y F09/F12 la corrigen después (aplicarRutas). No cuenta para decidir si se
   // escribe: se guarda junto con lo demás.
   for (const [ppu, b] of Object.entries(buses)) {
-    b.ultimaRuta = rutaFinal({ recorrido: b.recorrido, anterior: anterior.buses?.[ppu]?.ultimaRuta, ahoraMs, hasta: () => Timestamp.now() });
+    b.ultimaRuta = rutaFinal({ recorrido: b.recorrido, anterior: anterior.buses?.[ppu]?.ultimaRuta, sinop: rutaDelSinoptico(b, sinoptico, ppu), ahoraMs, hasta: () => Timestamp.now() });
   }
   return { buses, terminal, viajes, geocercaTerminal };
 }
@@ -539,9 +539,9 @@ export async function sincronizarDigicar({ db, dbToken = null, probar = false, f
   const anterior = (await refFlota.get()).data() ?? {};
   const lugares = await leerLugares(db);
   const rutas = await leerRutas(db, FieldValue);
-  const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
-  const n = Object.keys(buses).length;
   const sinoptico = await crearLectorSinoptico(db)(); // nunca lanza; null si falta o está viejo
+  const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp, { sinoptico });
+  const n = Object.keys(buses).length;
   batch.set(refFlota, {
     buses, terminal, viajes, geocercaTerminal, rutasKm: kmRutas(rutas), ...(sinoptico ? { sinoptico } : {}),
     actualizado: FieldValue.serverTimestamp(),
@@ -754,7 +754,8 @@ export async function correrDigicarEnVivo({
 
       const previos = Date.now() - pasadaAnteriorMs <= 15 * 60 * 1000 ? anterior.buses : {};
       const antesBuses = anterior.buses; // para la ruta final: lo guardado antes de esta pasada
-      const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp);
+      const sinopticoRuta = await leerSinoptico(Date.now()); // caché de 3 min (misma que al escribir), nunca lanza
+      const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp, { sinoptico: sinopticoRuta });
       anterior = { buses, terminal, viajes, geocercaTerminal };
       const ahoraMs = Date.now();
       pasadaAnteriorMs = ahoraMs;
@@ -766,6 +767,7 @@ export async function correrDigicarEnVivo({
         for (const [ppu, b] of Object.entries(buses)) {
           b.ultimaRuta = rutaFinal({
             recorrido: b.recorrido, anterior: antesBuses?.[ppu]?.ultimaRuta, salida: ultimaSalida(planillon, ppu, ahoraMs),
+            sinop: rutaDelSinoptico(b, sinopticoRuta, ppu),
             apoyo: apoyo.actual(ppu), ahoraMs, hasta: () => Timestamp.now(),
           });
         }
@@ -805,7 +807,7 @@ export async function correrDigicarEnVivo({
       const dentro = Object.values(buses).filter((b) => b.enTerminal).length;
       const resumen = `${mios.length} buses, ${dentro} en terminal · consulta ${demora} ms`;
       if (motivo) {
-        const sinoptico = await leerSinoptico(ahoraMs); // caché de 3 min, nunca lanza
+        const sinoptico = await leerSinoptico(ahoraMs); // caché de 3 min (la misma de la ruta), nunca lanza
         await refFlota.set({
           buses, terminal, viajes, geocercaTerminal, rutasKm: kmRutas(rutas), ...(sinoptico ? { sinoptico } : {}),
           actualizado: FieldValue.serverTimestamp(),

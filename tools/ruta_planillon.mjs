@@ -1,8 +1,9 @@
 // Ruta (`ultimaRuta`) de cada bus en digicar_sync: el planillón manda (07-12). La etiqueta por GPS saltaba entre F10/F13/104 en los
 // tramos compartidos; si el bus tiene una salida con hora real en `planillon/hoy` de las últimas 3 h, la ruta es ese servicio
-// (1040 = F10, 1043 = F13, 1014 = 114, 1004 = 104; -FTS no se toca: el GPS decide). Excepción: si el bus está confirmado F09/F12
-// (ruta_apoyo.mjs) después de esa salida, gana F09/F12. Sin salida del planillón vale el GPS, y una lectura no confirmada del GPS
-// (tramo compartido) no cambia la ruta que ya tenía.
+// (1040 = F10, 1043 = F13, 1014 = 114, 1004 = 104; -FTS no se toca: sigue el Sinóptico o el GPS). Excepción: si el bus está confirmado
+// F09/F12 (ruta_apoyo.mjs) después de esa salida, gana F09/F12. Sin salida del planillón manda el Sinóptico (08-12: servicio fresco
+// con mapeo, p. ej. T10TS = FTS aunque el trazado se vea como F13; caso SRPK56) y, sin él, el GPS; una lectura no confirmada del GPS
+// (tramo compartido) no cambia la ruta que ya tenía. Prioridad: planillón > Sinóptico > GPS.
 // Costo: 1 lectura de `planillon/hoy` por corrida y luego como máximo 1 cada 10 min (~144/día); si falla se sigue sin él.
 import { RUTAS_APOYO } from './rutas_red.mjs';
 import { msDeHoraChile } from './auto_san_carlos.mjs';
@@ -23,6 +24,20 @@ export function rutaDeServicio(servicio) {
   if (s.startsWith('1014')) return '114';
   if (s.startsWith('1004')) return '104';
   return null;
+}
+
+/// Servicio del Sinóptico → etiqueta de ruta de la app (08-12). Otros servicios (T1096, T1031…) no tienen mapeo.
+export const RUTA_DE_SERV_SINOPTICO = { T1040: 'F10', T1043: 'F13', T1014: '114', T1004: '104', T10TS: 'FTS' };
+export const rutaDeSinoptico = (serv) => RUTA_DE_SERV_SINOPTICO[String(serv ?? '').trim().toUpperCase()] ?? null;
+
+/// Dato del Sinóptico que puede decidir la ruta del bus: { ruta, sentido } o null. `sinoptico` = campo de crearLectorSinoptico
+/// (null si falta o está viejo > 15 min). Un bus en el terminal o en taller no se toca. sent I = vuelve a CH ('ida'), R = sale ('regreso').
+export function rutaDelSinoptico(bus, sinoptico, ppu) {
+  if (!sinoptico?.buses || bus?.enTerminal || bus?.lugarTipo === 'taller') return null;
+  const s = sinoptico.buses[ppu];
+  const ruta = rutaDeSinoptico(s?.serv);
+  if (!ruta) return null;
+  return { ruta, sentido: s.sent === 'I' ? 'ida' : s.sent === 'R' ? 'regreso' : null };
 }
 
 /// R = sale del terminal (va hacia el cabezal = 'regreso' de rutas_red); I = viene del cabezal (= 'ida').
@@ -47,9 +62,9 @@ export function ultimaSalida(planillon, ppu, ahoraMs = Date.now()) {
 
 /**
  * `ultimaRuta` final del bus. `recorrido` = ubicarEnRuta de esta pasada; `anterior` = ultimaRuta guardada; `salida` = ultimaSalida;
- * `apoyo` = { ruta, sentido } si ruta_apoyo lo tiene confirmado ahora; `hasta` = función que da la marca "visto ahora" (solo se llama si hace falta). Devuelve { ruta, sentido, hasta } o null.
+ * `sinop` = rutaDelSinoptico (o null); `apoyo` = { ruta, sentido } si ruta_apoyo lo tiene confirmado ahora; `hasta` = función que da la marca "visto ahora" (solo se llama si hace falta). Devuelve { ruta, sentido, hasta } o null.
  */
-export function rutaFinal({ recorrido, anterior, salida, apoyo, ahoraMs, hasta }) {
+export function rutaFinal({ recorrido, anterior, salida, sinop, apoyo, ahoraMs, hasta }) {
   if (apoyo) return { ruta: apoyo.ruta, sentido: apoyo.sentido ?? null, hasta: hasta() };
   const vigente = anterior?.ruta && ms(anterior.hasta) > ahoraMs - VIGENCIA_ULTIMA_MS ? anterior : null;
   // F09/F12 ya confirmada después de la última salida del planillón: gana (el GPS por calles compartidas no la pisa).
@@ -62,6 +77,11 @@ export function rutaFinal({ recorrido, anterior, salida, apoyo, ahoraMs, hasta }
       sentido: enRuta ? recorrido.sentido ?? null : igual ? vigente.sentido ?? null : salida.sentido,
       hasta: enRuta || !igual ? hasta() : vigente.hasta, // en el terminal no se refresca: la app mira su vigencia de 3 h
     };
+  }
+  // Sinóptico fresco con servicio conocido: manda sobre el GPS (un FTS que vuelve por calles del F13 se ve igual en el GPS).
+  if (sinop) {
+    const sentido = recorrido?.ruta === sinop.ruta ? recorrido.sentido ?? sinop.sentido : vigente?.ruta === sinop.ruta ? vigente.sentido ?? sinop.sentido : sinop.sentido;
+    return { ruta: sinop.ruta, sentido, hasta: hasta(), fuente: 'sinoptico' };
   }
   if (recorrido?.ruta && (recorrido.confirmado !== false || !vigente || recorrido.ruta === vigente.ruta)) return { ruta: recorrido.ruta, sentido: recorrido.sentido ?? null, hasta: hasta() };
   return vigente;
