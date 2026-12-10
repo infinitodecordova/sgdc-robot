@@ -26,6 +26,7 @@ import { SeguimientoFallas, fallasActuales, resumenLog, evaluarOdometro, odoDelD
 import { SeguimientoVueltas, resumenVueltasLog } from './digicar_vueltas.mjs';
 import { autoPieAndinoGps, detectarApoyoSinoptico, autoPieAndinoRuta, autoQuitarOTGps, autoSanCarlosGps, nuevoEstado as nuevoEstadoSanCarlos } from './auto_san_carlos.mjs';
 import { calcularTramos, crearSeguimiento } from './ruta_apoyo.mjs';
+import { sinDesmentidos } from './ruta_sinoptico.mjs';
 import { crearLectorPlanillon, rutaDelSinoptico, rutaFinal, ultimaSalida } from './ruta_planillon.mjs';
 import {
   CLAVES_SERIE, CLAVES_ATRIBUTO, leerExtra, ubicarEnTerminal, aprenderGeocerca, kmRutas, campoBateria, saludDeBus, SeguimientoSalud,
@@ -59,43 +60,63 @@ function metros(a, b) {
 
 
 /// Lugares fijos donde puede estar un bus. tipo 'taller': todo bus ahí está en taller.
-/// Se pueden agregar más en Firestore (config/lugares → lista: [{nombre, lat, lng, radio, tipo}]).
+/// Se pueden agregar más en Firestore (config/lugares → lista: [{nombre, lat, lng, radio, tipo, permanenciaMin?}]).
+/// `permanenciaMin` (10-12): minutos seguidos dentro del radio para que el bus quede "en" ese lugar (`aqui`, `salioDe`, viaje medido);
+/// sin él basta una posición. Es para lugares por donde pasan otras rutas (ver `confirmarPermanencia`).
 export const LUGARES = [
   { nombre: 'Taller Santa Cecilia', lat: -33.556244, lng: -70.576561, radio: 200, tipo: 'taller' },
   { nombre: 'Terminal San Carlos', lat: -33.589034870223834, lng: -70.54126717332171, radio: 300, tipo: 'terminal' },
   { nombre: 'Pie Andino', lat: -33.60321443100362, lng: -70.55378241397715, radio: 300, tipo: 'terminal' },
-  // Extremos de los apoyos F09/F12 (red.cl, 09-12). tipo 'apoyo': ni 'cabezal' (la app avisa "detenida en cabezal") ni 'taller'.
-  // Metro Elisa Correa es el cabezal del F13c y el extremo del F09: 'cabezal' para que salioDe + viaje medido sirvan al F13c que vuelve
-  // (un F09 que sale de ahí no queda "volviendo": `noVuelveDelLugar` en la app). No da OT Pie Andino.
-  { nombre: 'Metro Elisa Correa', lat: -33.57156, lng: -70.583485, radio: 300, tipo: 'cabezal' },
-  { nombre: 'Metro Pza. Puente Alto (F12)', lat: -33.609157, lng: -70.575086, radio: 300, tipo: 'apoyo' },
+  // Metro Elisa Correa es el cabezal del F13c y el extremo del F09 (09-12): 'cabezal' para que salioDe + viaje medido sirvan al F13c que vuelve
+  // (un F09 que sale de ahí no queda "volviendo": `noVuelveDelLugar` en la app). No da OT Pie Andino. Pasan también F13 normal (17–33 m) y F09:
+  // solo cuenta si el bus espera >= 3 min (10-12).
+  { nombre: 'Metro Elisa Correa', lat: -33.57156, lng: -70.583485, radio: 300, tipo: 'cabezal', permanenciaMin: 3 },
+  // Plaza Puente Alto (antes 'Metro Pza. Puente Alto (F12)', 10-12): extremo del F12, pero por encima pasan F10, F13 y F12 (0–82 m).
+  // tipo 'paso': lugar por donde pasan rutas, no destino (ni 'cabezal' ni 'taller' ni otro terminal); no da OT Pie Andino.
+  { nombre: 'Plaza Puente Alto', lat: -33.609157, lng: -70.575086, radio: 300, tipo: 'paso', permanenciaMin: 3 },
   { nombre: 'Cabezal Juanita', lat: -33.63569611936604, lng: -70.61039566169755, radio: 300, tipo: 'cabezal' },
   { nombre: 'Cabezal Campo de Deportes / Suárez Mujica', lat: -33.46025965727631, lng: -70.60977773917172, radio: 300, tipo: 'cabezal' },
   { nombre: 'Cabezal Providencia / Suecia', lat: -33.42067646471946, lng: -70.60782290455984, radio: 300, tipo: 'cabezal' },
 ];
+
+/// Nombres que tuvo un lugar fijo y siguen guardados en datos viejos (`aqui`, `salioDe`, `viajes` de digicar/flota): nombre viejo → actual.
+/// Todo lo que se lee de Firestore pasa por `nombreLugar`. La app tiene la misma tabla (lib/data/digicar.dart, `nombreLugarActual`).
+export const NOMBRES_ANTIGUOS = { 'Metro Pza. Puente Alto (F12)': 'Plaza Puente Alto' };
+export const nombreLugar = (n) => (n == null ? n : NOMBRES_ANTIGUOS[n] ?? n);
+/// ¿Es un cabezal (de donde parte el viaje de vuelta al terminal)? Por el `tipo` de LUGARES ('Metro Elisa Correa' lo es aunque no se llame
+/// 'Cabezal …'); los lugares agregados en Firestore (config/lugares) se reconocen por llamarse 'Cabezal …'. Única definición en los robots:
+/// la app tiene la misma lista en lib/data/digicar.dart (`esLugarCabezal`); mantener las dos iguales.
+export function esCabezal(nombre) {
+  const n = nombreLugar(nombre);
+  if (!n) return false;
+  const l = LUGARES.find((x) => x.nombre === n);
+  return l ? l.tipo === 'cabezal' : /^cabezal\b/i.test(String(n));
+}
 const RADIO_CERCA = 800; // metros: "Cerca de …"
 
 /// Dónde está "parado" el bus (un lugar fijo o el terminal), desde cuándo, y de dónde salió por última vez.
 /// Si llega al terminal habiendo salido de un lugar fijo hace poco, ese viaje se suma al promedio.
 ///   aqui: 'Cabezal Juanita' | 'Terminal' | null;  aquiDesde: Timestamp
 ///   salioDe: { lugar, fecha }  (se mantiene 3 h o hasta llegar al terminal)
-function permanencia(a, lugar, enTerminal, f, Timestamp, viajes) {
+function permanencia(a, lugar, enTerminal, f, Timestamp, viajes, conPermanencia = new Set()) {
   const ahora = f.posTs ?? new Date();
   const aqui = lugar && !lugar.cerca ? lugar.nombre : enTerminal ? 'Terminal' : null;
-  const aquiDesde = aqui && a?.aqui === aqui && a?.aquiDesde ? a.aquiDesde : aqui ? Timestamp.fromDate(ahora) : null;
-  let salioDe = a?.salioDe ?? null;
+  const aquiAntes = nombreLugar(a?.aqui ?? null); // datos viejos: nombre antiguo del lugar
+  const aquiDesde = aqui && aquiAntes === aqui && a?.aquiDesde ? a.aquiDesde : aqui ? Timestamp.fromDate(ahora) : null;
+  let salioDe = a?.salioDe ? { ...a.salioDe, lugar: nombreLugar(a.salioDe.lugar) } : null;
   // Acaba de dejar un lugar fijo (no el terminal): anotar la salida.
-  if (a?.aqui && a.aqui !== 'Terminal' && a.aqui !== aqui) {
-    salioDe = { lugar: a.aqui, fecha: Timestamp.fromDate(ahora) };
+  if (aquiAntes && aquiAntes !== 'Terminal' && aquiAntes !== aqui) {
+    salioDe = { lugar: aquiAntes, fecha: Timestamp.fromDate(ahora) };
   }
   // Acaba de llegar al terminal: si venía de un lugar fijo, medir el viaje.
-  if (aqui === 'Terminal' && a?.aqui !== 'Terminal' && salioDe?.fecha?.toDate) {
+  if (aqui === 'Terminal' && aquiAntes !== 'Terminal' && salioDe?.fecha?.toDate) {
     const min = (ahora - salioDe.fecha.toDate()) / 60000;
     if (min >= 3 && min <= 180) {
       const v = viajes[salioDe.lugar] ?? { min: 0, n: 0 };
       // Promedio que va olvidando de a poco los viajes viejos.
       const n = Math.min((v.n ?? 0) + 1, 30);
-      viajes[salioDe.lugar] = { min: Math.round(((v.min * (n - 1) + min) / n) * 10) / 10, n };
+      // `v: 2` (10-12) marca el viaje medido con permanencia: así se distinguen de los viejos, contaminados por buses que solo pasaban.
+      viajes[salioDe.lugar] = { min: Math.round(((v.min * (n - 1) + min) / n) * 10) / 10, n, ...(conPermanencia.has(salioDe.lugar) ? { v: 2 } : {}) };
       console.log(`digiCAR: viaje ${salioDe.lugar} → terminal: ${Math.round(min)} min.`);
     }
     salioDe = null;
@@ -103,6 +124,20 @@ function permanencia(a, lugar, enTerminal, f, Timestamp, viajes) {
   const s0 = salioDe?.fecha?.toDate?.();
   if (s0 && ahora - s0 > 3 * 3600 * 1000) salioDe = null;
   return { aqui, aquiDesde, salioDe };
+}
+
+/// Viajes medidos limpios (`digicar/flota.viajes` = { lugar: { min, n, v? } }, sin fecha). Se descartan (parten de cero) las entradas de un lugar con
+/// `permanenciaMin` que no traen `v: 2` (medidas cuando cualquier bus que pasaba contaba) y las claves con un nombre antiguo (no se migran).
+/// La app no necesita filtrar: el robot reescribe `viajes` en cada pasada y esas entradas desaparecen en la primera. No muta la entrada.
+export function limpiarViajes(viajes, lugares) {
+  const conPermanencia = new Set(lugares.filter((l) => l.permanenciaMin).map((l) => l.nombre));
+  const limpios = {};
+  for (const [lugar, v] of Object.entries(viajes ?? {})) {
+    if (Object.hasOwn(NOMBRES_ANTIGUOS, lugar)) continue;
+    if (conPermanencia.has(lugar) && v?.v !== 2) continue;
+    limpios[lugar] = v;
+  }
+  return limpios;
 }
 
 /// Lugar fijo donde está el bus ({...lugar, cerca: false}) o cerca del cual va ({..., cerca: true}).
@@ -118,6 +153,35 @@ function lugarDe(p, lugares, enCercaniaCH) {
     if (m <= RADIO_CERCA) return { ...l, cerca: true, dist: Math.round(m) };
   }
   return null;
+}
+const GRACIA_PERMANENCIA_MS = 150 * 1000; // un punto suelto fuera del radio (una pasada perdida) no reinicia la cuenta
+
+/// Lugares con `permanenciaMin` (10-12): el bus solo queda "en" el lugar si estuvo dentro del radio esos minutos seguidos (por
+/// posiciones válidas); si solo pasa, no queda ni `aqui`, ni `salioDe`, ni viaje medido al terminal. `lugar` = resultado de `lugarDe`;
+/// `previo` = el bus en la pasada anterior (si ya estaba "en" el lugar, sigue confirmado); `posMs` = hora de la posición;
+/// `memoria` = Map(ppu → { nombre, desde, ultima }) del proceso: **no se guarda en Firestore** (sin lecturas ni escrituras extra);
+/// al reiniciar la corrida la cuenta parte de cero. Un punto fuera del radio la mantiene hasta GRACIA_PERMANENCIA_MS.
+/// Devuelve el lugar (confirmado) o null: sin confirmar tampoco hay "cerca de" (cada F10/F13 que pasa lo mostraría). Lugares sin
+/// `permanenciaMin` se devuelven tal cual.
+export function confirmarPermanencia(lugar, ppu, previo, posMs, memoria) {
+  const m = memoria.get(ppu);
+  if (!lugar?.permanenciaMin) {
+    // Fuera de todo lugar con permanencia: la cuenta sigue viva un rato (punto suelto) y luego se borra.
+    if (m && posMs - m.ultima > GRACIA_PERMANENCIA_MS) memoria.delete(ppu);
+    return lugar;
+  }
+  if (lugar.cerca) return null; // cerca de un lugar de paso no es información
+  if (nombreLugar(previo?.aqui) === lugar.nombre) { // ya estaba aquí (confirmado antes): sigue
+    memoria.delete(ppu);
+    return lugar;
+  }
+  let c = m;
+  if (!c || c.nombre !== lugar.nombre || posMs - c.ultima > GRACIA_PERMANENCIA_MS) c = { nombre: lugar.nombre, desde: posMs, ultima: posMs };
+  c.ultima = Math.max(c.ultima, posMs);
+  memoria.set(ppu, c);
+  if (c.ultima - c.desde < lugar.permanenciaMin * 60000) return null;
+  memoria.delete(ppu);
+  return lugar;
 }
 const MIN_BUSES_TERMINAL = 10; // buses juntos para reconocer dónde está el terminal
 
@@ -373,7 +437,7 @@ function previoDeRuta(bus, ahoraMs) {
   return { ruta: u.ruta, sentido: u.sentido };
 }
 
-export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, { ahoraMs = Date.now(), log = console.log, sinoptico = null } = {}) {
+export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, { ahoraMs = Date.now(), log = console.log, sinoptico = null, memoria = new Map() } = {}) {
   // Centro del terminal: se recalcula cuando hay hartos buses juntos; si no, se usa el guardado.
   let terminal = buscarTerminal(mios);
   if (!terminal) terminal = anterior.terminal ?? null;
@@ -387,7 +451,8 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
   );
   const buses = {};
   // Tiempos de viaje aprendidos de cada lugar al terminal: { 'Cabezal Juanita': { min, n } }.
-  const viajes = structuredClone(anterior.viajes ?? {});
+  const viajes = limpiarViajes(structuredClone(anterior.viajes ?? {}), lugares);
+  const conPermanencia = new Set(lugares.filter((l) => l.permanenciaMin).map((l) => l.nombre));
   const { ubicarEnRuta } = await import('./rutas_red.mjs');
   for (const f of mios) {
     if (f.soc == null) continue;
@@ -406,7 +471,9 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
       dist, distPos, noConfiable, geo: { dentro: f.geoDentro, nombre: f.geoNombre, ts: f.geoTs }, geocercaTerminal, ahoraMs,
     });
     const enTerminal = ub.enTerminal;
-    const lugar = noConfiable ? null : lugarDe(f, lugares, dist != null && dist <= 800);
+    // Lugar fijo; los de paso (permanenciaMin) solo cuentan tras esperar esos minutos (memoria del proceso).
+    const lugar = noConfiable ? null
+      : confirmarPermanencia(lugarDe(f, lugares, dist != null && dist <= 800), f.ppu, anterior.buses?.[f.ppu], f.posTs?.getTime() ?? ahoraMs, memoria);
     // Odómetro pegado (el bus anda y el odómetro no sube) y odómetro de la primera lectura del día (km de hoy).
     const prev = anterior.buses?.[f.ppu];
     const enRuta = tienePos && dist > RADIO_CERCA && !lugar;
@@ -467,7 +534,7 @@ export async function calcularBuses(mios, anterior, lugares, rutas, Timestamp, {
       // Con GPS pegado no se mide ningún viaje ni se anota salida de lugar: queda sin lugar.
       ...(noConfiable
         ? { aqui: null, aquiDesde: null, salioDe: null }
-        : permanencia(anterior.buses?.[f.ppu], lugar, enTerminal, f, Timestamp, viajes)),
+        : permanencia(anterior.buses?.[f.ppu], lugar, enTerminal, f, Timestamp, viajes, conPermanencia)),
       // En qué recorrido y sentido va, y cuántos km le faltan (solo en ruta: ni en el terminal ni en un lugar fijo).
       recorrido: noConfiable || enTerminal === true || (lugar && !lugar.cerca)
         ? null
@@ -696,6 +763,7 @@ export async function correrDigicarEnVivo({
   const vueltas = await iniciarVueltas(db);
   const estadoSanCarlos = nuevoEstadoSanCarlos(); // OT San Carlos por GPS: qué llegadas ya se procesaron
   const estadoVuelta = nuevoEstadoSanCarlos(); // quitar OT al volver a CH (>= 5 min en el terminal)
+  const memoriaLugares = new Map(); // permanencia en lugares de paso (confirmarPermanencia): solo en memoria
   const estadoPieAndino = nuevoEstadoSanCarlos(); // OT Pie Andino (GPS, F09/F12 y Sinóptico): qué llegadas y tramos ya se procesaron
   estadoPieAndino.sinop = new Map(); // racha del Sinóptico en apoyo por bus (2 lecturas distintas >= 3 min)
   // Salud de la batería y pastillas (digicar/salud): 1 lectura por corrida; se escribe como mucho 1 vez por hora.
@@ -762,7 +830,7 @@ export async function correrDigicarEnVivo({
       const previos = Date.now() - pasadaAnteriorMs <= 15 * 60 * 1000 ? anterior.buses : {};
       const antesBuses = anterior.buses; // para la ruta final: lo guardado antes de esta pasada
       const sinopticoRuta = await leerSinoptico(Date.now()); // caché de 3 min (misma que al escribir), nunca lanza
-      const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp, { sinoptico: sinopticoRuta });
+      const { buses, terminal, viajes, geocercaTerminal } = await calcularBuses(mios, anterior, lugares, rutas, Timestamp, { sinoptico: sinopticoRuta, memoria: memoriaLugares });
       anterior = { buses, terminal, viajes, geocercaTerminal };
       const ahoraMs = Date.now();
       if (ahoraMs - ultimaComparacion >= 15 * 60 * 1000) { // solo log, con el doc de la caché (sin lectura extra)
@@ -775,10 +843,11 @@ export async function correrDigicarEnVivo({
         } catch { /* nunca tumba la pasada */ }
       }
       pasadaAnteriorMs = ahoraMs;
-      // F09/F12 (>= 1 km exclusivos) y planillón con salida real <= 3 h corrigen la ruta (ruta_planillon.mjs); antes de las vueltas.
+      // F09/F12 (>= 1 km exclusivos; no si el Sinóptico dice servicio real) y planillón con salida real <= 3 h corrigen la ruta (ruta_planillon.mjs); antes de las vueltas.
       let detectados = [];
       try {
-        detectados = apoyo.registrar(buses, ahoraMs);
+        // Un bus que el Sinóptico fresco tiene en F10/F13/114/104 no es apoyo aunque recorra calles de F09/F12 (10-12).
+        detectados = sinDesmentidos(apoyo.registrar(buses, ahoraMs), buses, sinopticoRuta);
         const planillon = await leerPlanillon(ahoraMs); // caché de 10 min, nunca lanza
         for (const [ppu, b] of Object.entries(buses)) {
           b.ultimaRuta = rutaFinal({

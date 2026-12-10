@@ -3,10 +3,13 @@
 // (1040 = F10, 1043 = F13, 1014 = 114, 1004 = 104; -FTS no se toca: sigue el Sinóptico o el GPS). Excepción: si el bus está confirmado
 // F09/F12 (ruta_apoyo.mjs) después de esa salida, gana F09/F12. Sin salida del planillón manda el Sinóptico (08-12: servicio fresco
 // con mapeo, p. ej. T10TS = FTS aunque el trazado se vea como F13; caso SRPK56) y, sin él, el GPS; una lectura no confirmada del GPS
-// (tramo compartido) no cambia la ruta que ya tenía. Prioridad: planillón > Sinóptico > GPS.
+// (tramo compartido) no cambia la ruta que ya tenía. Prioridad (10-12): F09/F12 del Sinóptico (T1092/T1096) > Sinóptico con servicio real
+// (F10/F13/F13c/114/104) > F09/F12 por GPS (ruta_apoyo.mjs) > planillón > GPS. El recorrido GPS por F09/F12 no pisa al Sinóptico fresco con
+// servicio real (la plaza de Puente Alto y el desvío de las ferias comparten calles con F09/F12); FTS o Sinóptico viejo no bloquean.
 // Costo: 1 lectura de `planillon/hoy` por corrida y luego como máximo 1 cada 10 min (~144/día); si falla se sigue sin él.
 import { RUTAS_APOYO } from './rutas_red.mjs';
 import { msDeHoraChile } from './auto_san_carlos.mjs';
+import { RUTA_DE_SERV_SINOPTICO, esRutaReal, rutaDeSinoptico, rutaDelSinoptico } from './ruta_sinoptico.mjs';
 
 const MIN = 60000;
 export const VENTANA_SALIDA_MS = 3 * 60 * MIN;
@@ -28,26 +31,8 @@ export function rutaDeServicio(servicio) {
   return null;
 }
 
-/// Servicio del Sinóptico → etiqueta de ruta de la app (08-12). T1092 = F12 y T1096 = F09 son apoyos a Pie Andino (usuario, 09-12):
-/// su R/I es el de su propio recorrido (retorno/ida de Pie Andino) y no dice nada de CH: no se traduce a sentido. En F10/F13/104 el
-/// estándar va al revés respecto de CH (R sale hacia el cabezal, I llega al terminal): así se interpreta en el resto del código. Otros servicios (T1031…) no tienen mapeo.
-/// 'T1043 C0' = F13c (F13 corto, Metro Elisa Correa ↔ CH; 09-12): se prueba el código completo y, si no está, el primer token.
-export const RUTA_DE_SERV_SINOPTICO = { T1040: 'F10', T1043: 'F13', 'T1043 C0': 'F13c', T1014: '114', T1004: '104', T10TS: 'FTS', T1092: 'F12', T1096: 'F09' };
-export const rutaDeSinoptico = (serv) => {
-  const cod = String(serv ?? '').trim().toUpperCase().replace(/^(T\d+)\s*(C\d+)$/, '$1 $2').replace(/\s+/g, ' ');
-  return RUTA_DE_SERV_SINOPTICO[cod] ?? RUTA_DE_SERV_SINOPTICO[cod.split(' ')[0]] ?? null;
-};
-
-/// Dato del Sinóptico que puede decidir la ruta del bus: { ruta, sentido } o null. `sinoptico` = campo de crearLectorSinoptico
-/// (null si falta o está viejo > 15 min). Un bus en el terminal o en taller no se toca. sent I = vuelve a CH ('ida'), R = sale ('regreso').
-export function rutaDelSinoptico(bus, sinoptico, ppu) {
-  if (!sinoptico?.buses || bus?.enTerminal || bus?.lugarTipo === 'taller') return null;
-  const s = sinoptico.buses[ppu];
-  const ruta = rutaDeSinoptico(s?.serv);
-  if (!ruta) return null;
-  if (RUTAS_APOYO.includes(ruta)) return { ruta, sentido: null }; // apoyo: R/I no es hacia/desde CH
-  return { ruta, sentido: s.sent === 'I' ? 'ida' : s.sent === 'R' ? 'regreso' : null };
-}
+// El mapeo Sinóptico → ruta y `rutaDelSinoptico` viven en ruta_sinoptico.mjs (10-12; se reexportan aquí).
+export { RUTA_DE_SERV_SINOPTICO, rutaDeSinoptico, rutaDelSinoptico };
 
 /// R = sale del terminal (va hacia el cabezal = 'regreso' de rutas_red); I = viene del cabezal (= 'ida').
 const sentidoDeServicio = (servicio) => (/-I(-|$)/i.test(String(servicio)) ? 'ida' : 'regreso');
@@ -74,14 +59,16 @@ export function ultimaSalida(planillon, ppu, ahoraMs = Date.now()) {
  * `sinop` = rutaDelSinoptico (o null); `apoyo` = { ruta, sentido } si ruta_apoyo lo tiene confirmado ahora; `hasta` = función que da la marca "visto ahora" (solo se llama si hace falta). Devuelve { ruta, sentido, hasta } o null.
  */
 export function rutaFinal({ recorrido, anterior, salida, sinop, apoyo, ahoraMs, hasta }) {
-  if (apoyo) return { ruta: apoyo.ruta, sentido: apoyo.sentido ?? null, hasta: hasta() };
   const vigente = anterior?.ruta && ms(anterior.hasta) > ahoraMs - VIGENCIA_ULTIMA_MS ? anterior : null;
-  // Sinóptico en un servicio de apoyo (T1092 = F12, T1096 = F09): gana al planillón y al GPS; sentido de la vigente si es la misma ruta.
+  // Sinóptico en un servicio de apoyo (T1092 = F12, T1096 = F09): gana a todo; sentido de la vigente si es la misma ruta.
   if (sinop && RUTAS_APOYO.includes(sinop.ruta)) {
     return { ruta: sinop.ruta, sentido: vigente?.ruta === sinop.ruta ? vigente.sentido ?? null : null, hasta: hasta(), fuente: 'sinoptico' };
   }
+  // Sinóptico con servicio real (F10/F13/F13c/114/104): el recorrido GPS por calles de F09/F12 (ferias, plaza de Puente Alto) no gana (10-12).
+  const sinopReal = esRutaReal(sinop?.ruta);
+  if (apoyo && !sinopReal) return { ruta: apoyo.ruta, sentido: apoyo.sentido ?? null, hasta: hasta() };
   // F09/F12 ya confirmada después de la última salida del planillón: gana (el GPS por calles compartidas no la pisa).
-  if (vigente && RUTAS_APOYO.includes(vigente.ruta) && (salida ? ms(vigente.hasta) > salida.realMs : recorrido?.confirmado !== true)) return vigente;
+  if (!sinopReal && vigente && RUTAS_APOYO.includes(vigente.ruta) && (salida ? ms(vigente.hasta) > salida.realMs : recorrido?.confirmado !== true)) return vigente;
   const dePlanillon = () => {
     const enRuta = recorrido?.ruta === salida.ruta;
     const igual = vigente?.ruta === salida.ruta;

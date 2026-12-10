@@ -28,6 +28,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { leerFlota } from './flota_ppus.mjs';
+import { esCabezal } from './digicar_sync.mjs'; // importarlo no arranca el robot de digiCAR
 import { autoQuitarOTSalida, autoSanCarlos, nuevoEstado } from './auto_san_carlos.mjs';
 import readline from 'node:readline';
 import {
@@ -376,7 +377,7 @@ export async function correrPlanillon({
           if (ms) delTerminal[ppuLimpia(ppu)] = ms;
           const c = v?.salioDe;
           const msc = c?.fecha?.toMillis?.();
-          if (msc && /cabezal/i.test(String(c.lugar ?? ''))) delCabezal[ppuLimpia(ppu)] = msc;
+          if (msc && esCabezal(c.lugar)) delCabezal[ppuLimpia(ppu)] = msc;
         }
         lecturasDigicar++;
         const r = completarConGps(salidas, delTerminal, dia, 'R');

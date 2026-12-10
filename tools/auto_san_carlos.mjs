@@ -7,7 +7,8 @@
 // (encendido salvo `false`; se lee como máximo cada 10 min y solo si hay un candidato nuevo).
 // 3) Pie Andino (06-12): buses de apoyo que hacen F09/F12 (no salen en el planillón). Mismo efecto con lugar "Pie Andino"
 //    (campo propio `otPieAndino`, interruptor `config/autoOT.pieAndino`): GPS >= 10 min en el lugar fijo "Pie Andino", o ruta
-//    F09/F12 reconocida por >= 1 km seguido en tramos exclusivos (ruta_apoyo.mjs, la llama digicar_sync), o (09-12) el Sinóptico fresco
+//    F09/F12 reconocida por >= 1 km seguido en tramos exclusivos (ruta_apoyo.mjs, la llama digicar_sync; desde el 10-12 no cuenta si el Sinóptico
+//    fresco tiene al bus en un servicio real F10/F13/114/104: `sinDesmentidos` de ruta_sinoptico.mjs), o (09-12) el Sinóptico fresco
 //    con servicio T1092/T1096 fuera de CH en 2 lecturas distintas separadas >= 3 min (`detectarApoyoSinoptico`, sin lecturas nuevas).
 // No pisa nada: solo pone OT si el bus no tiene condición (PT/AV/FS/OT quedan como están) y si nadie la cambió a mano
 // después de esa salida (`otSanCarlos` = salida por la que el robot ya lo puso: aunque lo quiten, no repite tras reiniciar). Volver lo saca "Quitar OT al cargar" (auto_ot.mjs), el admin o, desde el 07-12, "Quitar OT al volver a CH"
@@ -17,6 +18,7 @@
 
 import { condicionDe, otDelRobot } from './auto_correccion.mjs';
 import { diaChile, minutoChile } from './planillon_icr.mjs';
+import { rutaApoyoSinoptico } from './ruta_sinoptico.mjs';
 
 const MIN = 60000;
 const MAX_ATRAS_MS = 4 * 60 * MIN; // una salida de hace más de 4 h ya no se procesa (menos lecturas al reiniciar)
@@ -30,8 +32,9 @@ export const DESTINOS = {
   },
   pieAndino: {
     lugarGps: 'Pie Andino', lugar: 'Pie Andino', campo: 'otPieAndino', interruptor: 'pieAndino',
-    // Lugares fijos (tipo 'apoyo' en digicar_sync) donde el bus está en apoyo: el extremo F12 también cuenta (09-12); Metro Elisa Correa no: es también el cabezal del F13c.
-    lugaresGps: ['Pie Andino', 'Metro Pza. Puente Alto (F12)'],
+    // Solo Pie Andino (terminal). La Plaza Puente Alto ('paso': también pasan F10/F13) y Metro Elisa Correa (cabezal del F13c) no dan OT
+    // por GPS (10-12): el apoyo F12 se reconoce por el Sinóptico (T1092/T1096) o por el recorrido en tramos exclusivos.
+    lugaresGps: ['Pie Andino'],
     nombre: 'Robot Pie Andino', log: 'Auto Pie Andino', idGps: 'pa_gps',
   },
 };
@@ -258,8 +261,6 @@ export async function autoPieAndinoRuta(db, detecciones, { ahora = new Date(), e
   return n;
 }
 
-/// Servicios de apoyo del Sinóptico (T1092 = F12, T1096 = F09). Copia de ruta_planillon.mjs (que importa este módulo: sin ciclo).
-const SERV_APOYO_SINOPTICO = { T1092: 'F12', T1096: 'F09' };
 const SINOP_VIEJO_MS = 15 * MIN; // igual que el lector de digicar_sinoptico.mjs
 const SINOP_SEPARACION_MS = 3 * MIN; // dos lecturas distintas con >= 3 min entre ellas (no es un parpadeo)
 
@@ -274,11 +275,11 @@ export function detectarApoyoSinoptico(sinoptico, buses, { ahoraMs = Date.now(),
     if (!sinoptico?.buses || enMs == null || ahoraMs - enMs > SINOP_VIEJO_MS) return r; // sin dato fresco no se decide ni se borra
     for (const ppu of [...memoria.keys()]) {
       const b = buses?.[ppu];
-      const ruta = SERV_APOYO_SINOPTICO[String(sinoptico.buses[ppu]?.serv ?? '').trim().toUpperCase()];
+      const ruta = rutaApoyoSinoptico(sinoptico.buses[ppu]?.serv);
       if (!ruta || !b || b.enTerminal === true || b.lugarTipo === 'taller') memoria.delete(ppu);
     }
     for (const [ppu0, s] of Object.entries(sinoptico.buses)) {
-      const ruta = SERV_APOYO_SINOPTICO[String(s?.serv ?? '').trim().toUpperCase()];
+      const ruta = rutaApoyoSinoptico(s?.serv);
       const b = buses?.[ppu0];
       const ppu = ppuLimpia(ppu0);
       if (!ruta || !ppuValida(ppu) || !b || b.enTerminal === true || b.lugarTipo === 'taller') continue;

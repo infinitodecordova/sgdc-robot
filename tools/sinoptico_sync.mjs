@@ -11,7 +11,7 @@
 //
 // Cada pasada: 1 GetBusesEnTerminal + 1 GetDetalleBusesXOperador (~366 buses), filtrados a nuestras PPU; después, en serie,
 // 1 GetWhereIsTheBus por cada bus nuestro FUERA de CH que transmite (sinTxMin < 15): `ruta` = { serv, sent, km, largo, ubic }
-// (sent R = sale de CH, I = vuelve; km = recorridos; largo = largo del servicio+sentido, base + aprendido). ~30 llamadas.
+// (sent R = sale de CH, I = vuelve; km = recorridos; largo = el de la variante de ruta, tabla de sinoptico_largos.mjs; ver `largoParaRuta`). ~30 llamadas.
 // Escribe sinoptico/flota { buses, faltan, largos, ok, actualizado, control }:
 //  - al tiro (máx. 1 cada 3 min) si cambia algo relevante (servicio, enCH, terminal, ultimoPunto, detenido,
 //    fueraRecorrido, ruta.serv/sent, o sinTxMin cruza 15 min);
@@ -25,14 +25,17 @@ import { leerFlota } from './flota_ppus.mjs';
 import { ClienteSinoptico, fechaGpsMs, numero } from './sinoptico_api.mjs';
 import { MAX_RECHAZOS_LOGIN, guardarPausa, respetarPausa } from './pausa_login.mjs';
 import { recorteSeguro } from './log_seguro.mjs';
+import { largoDeRuta, normalizarCodigoRuta } from './sinoptico_largos.mjs';
 
 export const ID_OPERADOR = '3615'; // U10 - STU US3 (el de CH)
 export const TERMINAL_CH = 'U10-TCUV01'; // Camilo Henríquez
 
-/// Largos (km) por servicio + sentido ('T1040 I'), observados el 08-12. Lo aprendido se suma con max() (ver `aprenderLargo`).
+/// RESPALDO de largos (km) por servicio + sentido ('T1040 I'), observados el 08-12: solo para una variante de ruta que no está en la
+/// tabla `LARGOS_RUTA` (sinoptico_largos.mjs, 10-12). F13c: el Sinóptico solo tiene vigente la I (00I, 8.04 km: regreso Elisa Correa →
+/// CH); la R no existe allí (el 3.6 de red.cl del 09-12 no se comprobó y la I de red.cl, 5.5, resultó 2,5 km corta), así que sin R
+/// el largo queda null (sin barra) en vez de uno inventado.
 export const LARGOS_BASE = {
-  'T1040 I': 15.11, 'T1040 R': 14.2, 'T1043 I': 17.12, 'T1043 R': 18.08, 'T1014 R': 17.94, 'T1096 R': 7.86,
-  'T1043 C0 I': 5.5, 'T1043 C0 R': 3.6, // F13c (F13 corto, red.cl 09-12): I = regreso Elisa Correa → CH, R = ida CH → Elisa Correa
+  'T1040 I': 15.11, 'T1040 R': 14.2, 'T1043 I': 17.12, 'T1043 R': 18.08, 'T1014 R': 17.94, 'T1096 R': 7.86, 'T1043 C0 I': 8.04,
 };
 const LARGO_MAX_KM = 30; // un kmRuta mayor no se aprende (dato raro)
 const AVANCE_KM = 0.5; // ruta.km que cambia ≥ 0,5 km deja escribir como "posición" cada 3 min
@@ -81,13 +84,29 @@ export function armarFlota(detalle, enTerminal, flota) {
   return { buses, faltan };
 }
 
-/// Largo de un servicio+sentido: max(base, lo aprendido, kmRuta visto ≤ 30). Modifica `largos` y devuelve el valor (o null).
-export function aprenderLargo(largos, serv, sent, km) {
-  const clave = `${serv} ${sent}`;
-  let v = Math.max(LARGOS_BASE[clave] ?? 0, largos[clave] ?? 0);
+/// Respaldo (c): max(`LARGOS_BASE`, aprendido) por servicio+sentido de un código de ruta normalizado; 0 si no hay.
+const respaldoServSent = (largos, cod) => {
+  const clave = `${servDeCodigo(cod)} ${cod.slice(-1)}`;
+  return Math.max(LARGOS_BASE[clave] ?? 0, largos?.[clave] ?? 0);
+};
+
+/// Largo de la variante de ruta de un bus ('T1043 05I'), con la prioridad: (a) tabla `LARGOS_RUTA` (suma de los puntos de GetRuta);
+/// (b) aprendido por código completo de variante; (c) respaldo servicio+sentido (`LARGOS_BASE` y lo aprendido antes). Solo lectura.
+export function largoParaRuta(largos, codigo) {
+  const cod = normalizarCodigoRuta(codigo);
+  return largoDeRuta(cod) ?? largos?.[cod] ?? (respaldoServSent(largos, cod) || null);
+}
+
+/// Aprende el largo de una variante que NO está en la tabla: parte del respaldo servicio+sentido y crece con el mayor kmRuta visto
+/// (≤ 30), clave = código completo (no contamina otras variantes ni el respaldo). Modifica `largos` y devuelve el largo (o null).
+export function aprenderLargoRuta(largos, codigo, km) {
+  const cod = normalizarCodigoRuta(codigo);
+  const fijo = largoDeRuta(cod);
+  if (fijo != null) return fijo;
+  let v = largos[cod] ?? respaldoServSent(largos, cod);
   if (km != null && km > 0 && km <= LARGO_MAX_KM) v = Math.max(v, km);
-  if (v > 0) largos[clave] = Math.round(v * 100) / 100;
-  return largos[clave] ?? null;
+  if (v > 0) largos[cod] = Math.round(v * 100) / 100;
+  return largos[cod] ?? null;
 }
 
 /// Servicio de un codigoRutaConsola: 'T1043 00R' → 'T1043'; con variante, 'T1043 C0 00R' → 'T1043 C0' (F13c, largo propio).
@@ -107,7 +126,7 @@ export function rutaDesde(out, largos = LARGOS_BASE) {
   const km = numero(out.kmRuta);
   const sinAvance = serv.toUpperCase() === 'T10TS' || km == null || (km <= 0 && ubic !== 'En Ruta');
   if (sinAvance) return { serv, sent: ult, km: null, largo: null, ubic };
-  return { serv, sent: ult, km: redondear(km, 2), largo: largos?.[`${serv} ${ult}`] ?? null, ubic };
+  return { serv, sent: ult, km: redondear(km, 2), largo: largoParaRuta(largos, codigo), ubic };
 }
 
 const cruza = (a, b) => (a != null && a >= SIN_TX_UMBRAL_MIN) !== (b != null && b >= SIN_TX_UMBRAL_MIN);
@@ -199,7 +218,7 @@ export async function leerSinoptico(cliente, flota, largos = {}) {
       const ult = cod.slice(-1).toUpperCase();
       if (out && (ult === 'I' || ult === 'R')) {
         const km = numero(out.kmRuta);
-        if (servDeCodigo(cod).toUpperCase() !== 'T10TS') aprenderLargo(largos, servDeCodigo(cod), ult, km);
+        if (servDeCodigo(cod).toUpperCase() !== 'T10TS') aprenderLargoRuta(largos, cod, km);
         b.ruta = rutaDesde(out, largos);
         if (b.ruta) rutaOk++;
       }
@@ -212,9 +231,14 @@ export async function leerSinoptico(cliente, flota, largos = {}) {
 }
 
 /// Mezcla lo aprendido que guardó Firestore con la base: max por clave; ignora basura.
+/// Claves que ya no valen y no deben volver desde lo guardado en Firestore: 'T1043 C0 R' = 3.6 (red.cl 09-12, no comprobado; el
+/// Sinóptico no tiene R vigente para F13c, 10-12). Sin esto `respaldoServSent` lo reviviría.
+export const LARGOS_RETIRADOS = ['T1043 C0 R'];
+
 export function mezclarLargos(guardados) {
   const out = {};
   for (const [k, v] of Object.entries(guardados ?? {})) {
+    if (LARGOS_RETIRADOS.includes(k)) continue;
     if (typeof v === 'number' && v > 0 && v <= LARGO_MAX_KM) out[k] = v;
   }
   for (const [k, v] of Object.entries(LARGOS_BASE)) out[k] = Math.max(out[k] ?? 0, v);
