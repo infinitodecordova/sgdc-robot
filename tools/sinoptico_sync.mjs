@@ -25,7 +25,7 @@ import { leerFlota } from './flota_ppus.mjs';
 import { ClienteSinoptico, fechaGpsMs, numero } from './sinoptico_api.mjs';
 import { MAX_RECHAZOS_LOGIN, guardarPausa, respetarPausa } from './pausa_login.mjs';
 import { recorteSeguro } from './log_seguro.mjs';
-import { largoDeRuta, normalizarCodigoRuta } from './sinoptico_largos.mjs';
+import { finDeRuta, largoDeRuta, normalizarCodigoRuta } from './sinoptico_largos.mjs';
 
 export const ID_OPERADOR = '3615'; // U10 - STU US3 (el de CH)
 export const TERMINAL_CH = 'U10-TCUV01'; // Camilo Henríquez
@@ -115,7 +115,9 @@ export function servDeCodigo(codigo) {
   return /^C\d+$/i.test(toks[1] ?? '') ? `${toks[0]} ${toks[1].toUpperCase()}` : toks[0];
 }
 
-/// Avance de un bus a partir del bloque `out` de GetWhereIsTheBus (ya con lista blanca) → { serv, sent, km, largo, ubic } o null.
+/// Avance de un bus a partir del bloque `out` de GetWhereIsTheBus (ya con lista blanca) → { serv, sent, km, largo, fin, ubic } o null.
+/// `fin` (10-12) = lugar donde termina su variante de ruta ('Terminal CH', 'Terminal San Carlos'…; `finDeRuta`), null si no se sabe: así
+/// la app sabe a dónde va el bus sin suponerlo por el número de ruta (104 y 114 terminan en San Carlos, no en CH).
 /// FTS (T10TS) o km ≤ 0 sin "En Ruta": sin avance (km y largo null).
 export function rutaDesde(out, largos = LARGOS_BASE) {
   const codigo = String(out?.codigoRutaConsola ?? '').trim();
@@ -125,8 +127,9 @@ export function rutaDesde(out, largos = LARGOS_BASE) {
   const ubic = out.descripcionUbicacion ? String(out.descripcionUbicacion).trim() : null;
   const km = numero(out.kmRuta);
   const sinAvance = serv.toUpperCase() === 'T10TS' || km == null || (km <= 0 && ubic !== 'En Ruta');
-  if (sinAvance) return { serv, sent: ult, km: null, largo: null, ubic };
-  return { serv, sent: ult, km: redondear(km, 2), largo: largoParaRuta(largos, codigo), ubic };
+  const fin = serv.toUpperCase() === 'T10TS' ? null : finDeRuta(codigo);
+  if (sinAvance) return { serv, sent: ult, km: null, largo: null, fin, ubic };
+  return { serv, sent: ult, km: redondear(km, 2), largo: largoParaRuta(largos, codigo), fin, ubic };
 }
 
 const cruza = (a, b) => (a != null && a >= SIN_TX_UMBRAL_MIN) !== (b != null && b >= SIN_TX_UMBRAL_MIN);

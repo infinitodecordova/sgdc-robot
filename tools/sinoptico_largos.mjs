@@ -53,3 +53,103 @@ export const normalizarCodigoRuta = (codigo) => String(codigo ?? '').trim().toUp
 
 /// Largo (km) de la variante de ruta (p. ej. 'T1043 05I'), o null si no está en la tabla.
 export const largoDeRuta = (codigo) => LARGOS_RUTA[normalizarCodigoRuta(codigo)] ?? null;
+
+/// Lugar donde TERMINA cada variante de ruta (último punto de GetRuta: el terminal CH o el lugar fijo a ≤ 500 m; null = ninguno).
+/// 'T1004 00I' termina en Terminal San Carlos, no en CH.
+export const FIN_RUTA = {
+  "T1004 00I": "Terminal San Carlos",
+  "T1004 00R": "Cabezal Providencia / Suecia",
+  "T1004 01I": "Terminal San Carlos",
+  "T1004 07I": "Terminal San Carlos",
+  "T1014 00I": "Terminal San Carlos",
+  "T1014 00R": "Cabezal Campo de Deportes / Suárez Mujica",
+  "T1014 07I": "Terminal San Carlos",
+  "T1040 00I": "Terminal CH",
+  "T1040 00R": "Cabezal Juanita",
+  "T1040 06I": "Terminal CH",
+  "T1040 06R": "Cabezal Juanita",
+  "T1040 07R": "Cabezal Juanita",
+  "T1043 00I": "Terminal CH",
+  "T1043 00R": "Cabezal Juanita",
+  "T1043 05I": "Terminal CH",
+  "T1043 05R": "Cabezal Juanita",
+  "T1043 06I": "Terminal CH",
+  "T1043 06R": "Cabezal Juanita",
+  "T1043 07I": "Terminal CH",
+  "T1043 07R": "Cabezal Juanita",
+  "T1043 10I": "Terminal CH",
+  "T1043 10R": "Cabezal Juanita",
+  "T1043 C0 00I": "Terminal CH",
+  "T1092 00I": null,
+  "T1092 00R": "Cabezal Juanita",
+  "T1092 05I": null,
+  "T1092 05R": "Cabezal Juanita",
+  "T1092 06I": null,
+  "T1092 06R": "Cabezal Juanita",
+  "T1092 07R": "Cabezal Juanita",
+  "T1096 00I": "Metro Elisa Correa",
+  "T1096 00R": "Pie Andino",
+  "T1096 06R": "Pie Andino",
+  "T1096 07I": "Metro Elisa Correa",
+  "T1096 07R": "Pie Andino",
+  "T1096 08I": "Metro Elisa Correa",
+  "T1096 08R": "Pie Andino",
+  "T1096 09I": "Metro Elisa Correa",
+  "T1096 10R": "Pie Andino",
+  "T1096 11R": "Pie Andino",
+};
+
+/// Lugar donde EMPIEZA cada variante de ruta (primer punto).
+export const INICIO_RUTA = {
+  "T1004 00I": "Cabezal Providencia / Suecia",
+  "T1004 00R": "Terminal San Carlos",
+  "T1004 01I": "Cabezal Providencia / Suecia",
+  "T1004 07I": "Cabezal Providencia / Suecia",
+  "T1014 00I": "Cabezal Campo de Deportes / Suárez Mujica",
+  "T1014 00R": "Terminal San Carlos",
+  "T1014 07I": "Cabezal Campo de Deportes / Suárez Mujica",
+  "T1040 00I": "Cabezal Juanita",
+  "T1040 00R": "Terminal CH",
+  "T1040 06I": "Cabezal Juanita",
+  "T1040 06R": "Terminal CH",
+  "T1040 07R": "Terminal CH",
+  "T1043 00I": "Cabezal Juanita",
+  "T1043 00R": "Terminal CH",
+  "T1043 05I": "Cabezal Juanita",
+  "T1043 05R": "Terminal CH",
+  "T1043 06I": "Cabezal Juanita",
+  "T1043 06R": "Terminal CH",
+  "T1043 07I": "Cabezal Juanita",
+  "T1043 07R": "Terminal CH",
+  "T1043 10I": "Cabezal Juanita",
+  "T1043 10R": "Terminal CH",
+  "T1043 C0 00I": "Terminal CH",
+  "T1092 00I": "Cabezal Juanita",
+  "T1092 00R": null,
+  "T1092 05I": "Cabezal Juanita",
+  "T1092 05R": null,
+  "T1092 06I": "Cabezal Juanita",
+  "T1092 06R": null,
+  "T1092 07R": null,
+  "T1096 00I": "Pie Andino",
+  "T1096 00R": "Metro Elisa Correa",
+  "T1096 06R": "Metro Elisa Correa",
+  "T1096 07I": "Pie Andino",
+  "T1096 07R": "Metro Elisa Correa",
+  "T1096 08I": "Pie Andino",
+  "T1096 08R": "Metro Elisa Correa",
+  "T1096 09I": "Pie Andino",
+  "T1096 10R": "Metro Elisa Correa",
+  "T1096 11R": "Metro Elisa Correa",
+};
+
+/// Dónde termina la ruta de [codigo] ('T1043 05I'): el de su variante y, si no está en la tabla, el de otra variante del mismo servicio y
+/// sentido (la primera con lugar conocido). Null si no se sabe.
+export function finDeRuta(codigo) {
+  const cod = normalizarCodigoRuta(codigo);
+  if (cod in FIN_RUTA) return FIN_RUTA[cod];
+  const base = cod.replace(/ \d{2}([IR])$/, ' $1');
+  if (base === cod) return null;
+  for (const [k, v] of Object.entries(FIN_RUTA)) if (v && k.replace(/ \d{2}([IR])$/, ' $1') === base) return v;
+  return null;
+}
