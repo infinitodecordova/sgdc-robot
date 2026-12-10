@@ -143,13 +143,18 @@ export const INICIO_RUTA = {
   "T1096 11R": "Metro Elisa Correa",
 };
 
-/// Dónde termina la ruta de [codigo] ('T1043 05I'): el de su variante y, si no está en la tabla, el de otra variante del mismo servicio y
-/// sentido (la primera con lugar conocido). Null si no se sabe.
-export function finDeRuta(codigo) {
+/// Lugar de una variante de ruta en [tabla] ('T1043 05I'): el de su variante y, si no está, el de otra variante del mismo servicio y
+/// sentido (la primera con lugar conocido; [codigo] puede venir sin variante: 'T1014 R'). Null si no se sabe.
+const lugarDeRuta = (tabla, codigo) => {
   const cod = normalizarCodigoRuta(codigo);
-  if (cod in FIN_RUTA) return FIN_RUTA[cod];
+  if (cod in tabla) return tabla[cod];
   const base = cod.replace(/ \d{2}([IR])$/, ' $1');
-  if (base === cod) return null;
-  for (const [k, v] of Object.entries(FIN_RUTA)) if (v && k.replace(/ \d{2}([IR])$/, ' $1') === base) return v;
+  for (const [k, v] of Object.entries(tabla)) if (v && k.replace(/ \d{2}([IR])$/, ' $1') === base) return v;
   return null;
-}
+};
+
+/// Dónde termina la ruta de [codigo] ('T1043 05I'). Null si no se sabe.
+export const finDeRuta = (codigo) => lugarDeRuta(FIN_RUTA, codigo);
+
+/// Dónde EMPIEZA la ruta de [codigo] ('T1004 00R' → 'Terminal San Carlos'; 'T1040 00R' → 'Terminal CH'). Null si no se sabe.
+export const inicioDeRuta = (codigo) => lugarDeRuta(INICIO_RUTA, codigo);

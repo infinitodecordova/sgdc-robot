@@ -8,6 +8,7 @@
 // servicio real (la plaza de Puente Alto y el desvío de las ferias comparten calles con F09/F12); FTS o Sinóptico viejo no bloquean.
 // Costo: 1 lectura de `planillon/hoy` por corrida y luego como máximo 1 cada 10 min (~144/día); si falla se sigue sin él.
 import { RUTAS_APOYO } from './rutas_red.mjs';
+import { inicioDeRuta } from './sinoptico_largos.mjs';
 import { msDeHoraChile } from './auto_san_carlos.mjs';
 import { RUTA_DE_SERV_SINOPTICO, esRutaReal, rutaDeSinoptico, rutaDelSinoptico } from './ruta_sinoptico.mjs';
 
@@ -31,10 +32,36 @@ export function rutaDeServicio(servicio) {
   return null;
 }
 
+/// Servicio del Sinóptico de un servicio del ICR ('1014-R' → 'T1014', '1043C-R' → 'T1043 C0'); null si no se conoce (FTS, otro).
+export function servicioSinopticoDe(servicio) {
+  const s = String(servicio ?? '').toUpperCase();
+  if (!s || s.includes('FTS')) return null;
+  if (/^1043-?C/.test(s)) return 'T1043 C0';
+  const m = /^(1040|1043|1014|1004)/.exec(s);
+  return m ? `T${m[1]}` : null;
+}
+
+export const TERMINAL_CH = 'Terminal CH';
+
+/// Lugar donde EMPIEZA la salida del planillón ('1014-R' → 'Terminal San Carlos', '1040-R' → 'Terminal CH', '1014-I' → un cabezal). El dato sale del
+/// trazado del Sinóptico (`INICIO_RUTA`); null si no se sabe (FTS, F13c R sin trazado vigente, servicio desconocido).
+export function inicioDelServicio(servicio) {
+  const serv = servicioSinopticoDe(servicio);
+  if (!serv) return null;
+  return inicioDeRuta(`${serv} ${/-I(-|$)/i.test(String(servicio)) ? 'I' : 'R'}`);
+}
+
+/// ¿La salida R del planillón parte del terminal CH? Sí salvo que el trazado diga otro inicio (104/114 R parten de San Carlos). Sin dato = CH,
+/// como antes (F10/F13/F13c y FTS).
+export const saleDelTerminalCH = (servicio) => {
+  const ini = inicioDelServicio(servicio);
+  return ini == null || ini === TERMINAL_CH;
+};
+
 // El mapeo Sinóptico → ruta y `rutaDelSinoptico` viven en ruta_sinoptico.mjs (10-12; se reexportan aquí).
 export { RUTA_DE_SERV_SINOPTICO, rutaDeSinoptico, rutaDelSinoptico };
 
-/// R = sale del terminal (va hacia el cabezal = 'regreso' de rutas_red); I = viene del cabezal (= 'ida').
+/// R = 'regreso' de rutas_red (hacia el cabezal; sale de CH, salvo 104/114 que parten de San Carlos: `inicioDelServicio`); I = viene del cabezal (= 'ida').
 const sentidoDeServicio = (servicio) => (/-I(-|$)/i.test(String(servicio)) ? 'ida' : 'regreso');
 
 /// Última salida con hora real de `ppu` en las últimas 3 h: { ruta, sentido, realMs } o null. `planillon` = documento planillon/hoy.

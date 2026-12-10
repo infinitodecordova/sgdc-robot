@@ -8,7 +8,8 @@
 // (desde el 06-12, decisión del usuario: el servicio 1004 tiene salidas de 00:00 a 04:00); HORARIO queda
 // por si hay que volver a acotarlo (desde == hasta = todo el día).
 //   node planillon_sync.mjs --loop --cada 180
-// Cada pasada lee de los servicios de los dos sentidos (R: 1040-R, 1043-R, 1014-R, 1004-R y sus FTS, salen del terminal;
+// Cada pasada lee de los servicios de los dos sentidos (R: 1040-R, 1043-R, 1014-R, 1004-R y sus FTS, salen del terminal; ojo (10-12): según
+// el trazado del Sinóptico 1014-R y 1004-R parten de Terminal San Carlos, no de CH: su hora real es la salida de San Carlos;
 // I: 1040-I, 1043-I, 1014-I, 1004-I y sus FTS, vienen del cabezal) el bloque actual y el siguiente (y el anterior en los
 // primeros 15 min del bloque). Sentido R va en buses.PPU con conductor; sentido I en buses.PPU.viene SIN
 // conductor (la salida real del cabezal sale de digiCAR → salioDe).
@@ -30,6 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { leerFlota } from './flota_ppus.mjs';
 import { esCabezal } from './digicar_sync.mjs'; // importarlo no arranca el robot de digiCAR
 import { autoQuitarOTSalida, autoSanCarlos, nuevoEstado } from './auto_san_carlos.mjs';
+import { inicioDelServicio, saleDelTerminalCH } from './ruta_planillon.mjs';
 import readline from 'node:readline';
 import {
   CAMPO_SERVICIOS, SERVICIOS_I, SERVICIOS_R, SesionIcr, bloqueDeAhora, diaChile, esErrorDeRed, fechaIcr, minutoChile,
@@ -94,7 +96,7 @@ const pendiente = (s, minuto) => !s.real && !s.fuera && vence(s) >= minuto - PEN
 
 /**
  * Arma buses a partir de las salidas del día:
- *   { PPU: { servicio, hora, despacho, real, conductor, gps?, salio?, viene? } }
+ *   { PPU: { servicio, hora, despacho, real, conductor, ini?, gps?, salio?, viene? } }
  * Sentido R (sale del terminal), como siempre:
  * - Manda la próxima salida pendiente; si además ya salió antes, esa queda en `salio`.
  * - Si no le queda ninguna pendiente, va la última ya cumplida por hora programada (salió, el ICR la sacó o
@@ -125,6 +127,7 @@ export function armarBuses(salidas, minuto = minutoChile()) {
         despacho: base.despacho ?? null,
         real: base.real ?? null,
         conductor: base.conductor ?? null,
+        ...(inicioDelServicio(base.servicio) ? { ini: inicioDelServicio(base.servicio) } : {}), // dónde parte (trazado del Sinóptico): 104/114 R = San Carlos
         ...(base.gps ? { gps: true } : {}),
         ...(prox && ult?.real ? { salio: { servicio: ult.servicio, hora: ult.hora, real: ult.real, ...(ult.gps ? { gps: true } : {}) } } : {}),
       });
@@ -190,16 +193,17 @@ export function faltaHoraReal(salidas, minuto) {
 
 /**
  * Completa la hora real de un sentido con lo que vio digiCAR (`digicar/flota` → buses):
- *   R: la salida del terminal (salida.fecha) · I: la salida del cabezal (salioDe.fecha, si es un cabezal).
+ *   R: la salida del terminal CH (salida.fecha; 104/114 R: la de Terminal San Carlos, salioDe) · I: la salida del cabezal (salioDe.fecha, si es un cabezal).
  * Cuenta si salió entre 30 min antes y 90 min después de su hora de despacho, el mismo día. Si un bus tiene
  * varias salidas pendientes, la salida del GPS va a la de hora más cercana, y nunca la misma a dos.
  * @param gps { PPU: milisegundos de esa salida }
+ * @param filtro (opcional) qué salidas del sentido se completan con este `gps` (p. ej. solo las que parten de un lugar)
  * Devuelve [ 'SRSC51 10:06', ... ] para el log.
  */
-export function completarConGps(salidas, gps, dia, sentido = 'R') {
+export function completarConGps(salidas, gps, dia, sentido = 'R', filtro = () => true) {
   const hechas = [];
   const porPpu = {};
-  for (const s of Object.values(salidas)) if (sentidoDe(s.servicio) === sentido) (porPpu[s.ppu] ??= []).push(s);
+  for (const s of Object.values(salidas)) if (sentidoDe(s.servicio) === sentido && filtro(s)) (porPpu[s.ppu] ??= []).push(s);
   for (const [ppu, l] of Object.entries(porPpu)) {
     const ms = gps[ppu];
     if (!ms || diaChile(new Date(ms)) !== dia) continue;
@@ -215,6 +219,30 @@ export function completarConGps(salidas, gps, dia, sentido = 'R') {
     hechas.push(`${ppu} ${s.real}`);
   }
   return hechas;
+}
+
+/// Completa la hora real de todas las salidas pendientes con `digicar/flota.buses` (ver `completarConGps`):
+/// R = salida del terminal CH (`salida`), salvo las que parten de otro lugar según el trazado del Sinóptico (104/114 R: `salioDe` de
+/// Terminal San Carlos); I = salida de un cabezal (`salioDe`). Devuelve { r: [...], i: [...] } para el log.
+export function completarDesdeDigicar(salidas, buses, dia) {
+  const delTerminal = {}; // R: salida del terminal CH
+  const delCabezal = {}; // I: salida de un cabezal
+  const delLugar = {}; // lugar → { PPU: ms } de su última salida (R de 104/114: Terminal San Carlos)
+  for (const [ppu, v] of Object.entries(buses ?? {})) {
+    const ms = v?.salida?.fecha?.toMillis?.();
+    if (ms) delTerminal[ppuLimpia(ppu)] = ms;
+    const c = v?.salioDe;
+    const msc = c?.fecha?.toMillis?.();
+    if (msc && esCabezal(c.lugar)) delCabezal[ppuLimpia(ppu)] = msc;
+    if (msc && c.lugar) (delLugar[c.lugar] ??= {})[ppuLimpia(ppu)] = msc;
+  }
+  const r = completarConGps(salidas, delTerminal, dia, 'R', (s) => saleDelTerminalCH(s.servicio));
+  // Salidas R que parten de otro lugar: su hora real es la salida de ese lugar.
+  const otros = Object.values(salidas).filter((s) => sentidoDe(s.servicio) === 'R' && !saleDelTerminalCH(s.servicio));
+  for (const lugar of new Set(otros.map((s) => inicioDelServicio(s.servicio)))) {
+    r.push(...completarConGps(salidas, delLugar[lugar] ?? {}, dia, 'R', (s) => inicioDelServicio(s.servicio) === lugar));
+  }
+  return { r, i: completarConGps(salidas, delCabezal, dia, 'I') };
 }
 
 /// "SRSC51 salió 10:06 · SRPK19 sale 10:41 (1040-R) · SRRX13 ya no figura" (sin nombres: el log es público).
@@ -370,18 +398,8 @@ export async function correrPlanillon({
       ultimoDigicar = Date.now();
       try {
         const buses = (await db.doc('digicar/flota').get()).data()?.buses ?? {};
-        const delTerminal = {}; // R: salida del terminal
-        const delCabezal = {}; // I: salida de un cabezal
-        for (const [ppu, v] of Object.entries(buses)) {
-          const ms = v?.salida?.fecha?.toMillis?.();
-          if (ms) delTerminal[ppuLimpia(ppu)] = ms;
-          const c = v?.salioDe;
-          const msc = c?.fecha?.toMillis?.();
-          if (msc && esCabezal(c.lugar)) delCabezal[ppuLimpia(ppu)] = msc;
-        }
         lecturasDigicar++;
-        const r = completarConGps(salidas, delTerminal, dia, 'R');
-        const i = completarConGps(salidas, delCabezal, dia, 'I');
+        const { r, i } = completarDesdeDigicar(salidas, buses, dia);
         if (r.length) notas.push(`salida real por GPS: ${r.join(', ')}`);
         if (i.length) notas.push(`salida del cabezal por GPS: ${i.join(', ')}`);
       } catch (e) {

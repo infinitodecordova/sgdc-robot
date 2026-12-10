@@ -1,5 +1,5 @@
 // OT San Carlos: un bus nuestro queda solo en "otro terminal" (OT, lugar "San Carlos") por dos caminos.
-// 1) Planillón: sale por el servicio ICR 1014 (114) o 1004 (104), 1014-R / 1004-R (y -FTS), del terminal hacia el otro extremo:
+// 1) Planillón: sale por el servicio ICR 1014 (114) o 1004 (104), 1014-R / 1004-R (y -FTS; parten de Terminal San Carlos según el trazado del Sinóptico):
 //    el planillón dice con certeza qué servicio hace el bus; basta que la salida tenga hora real (el robot la saca de
 //    digiCAR). Corre dentro de planillon_sync, que ya tiene las salidas en memoria.
 // 2) GPS (digiCAR): el bus está de forma continua >= 10 min en el lugar fijo "Terminal San Carlos" (pasar cerca no basta:

@@ -1,6 +1,6 @@
 // Avance de ruta del Sinóptico dentro de digicar/flota (campo `sinoptico`). La app ya escucha digicar/flota; así no
 // necesita otro listener. digicar_sync lee sinoptico/flota como máx. 1 vez cada 3 min (~480 lecturas/día) y copia solo
-// { serv, sent, km, largo, fin, dCH } de los buses con ruta. Sin datos o viejos (> 15 min): null (no se escribe el campo).
+// { serv, sent, km, largo, fin, ini, dCH } de los buses con ruta. Sin datos o viejos (> 15 min): null (no se escribe el campo).
 
 export const CACHE_SINOPTICO_MS = 3 * 60 * 1000;
 export const VIEJO_SINOPTICO_MS = 15 * 60 * 1000;
@@ -32,7 +32,7 @@ export function campoSinoptico(doc, ahoraMs = Date.now()) {
     const dCH = Number.isFinite(b.lat) && Number.isFinite(b.lng)
       ? Math.round(distanciaKm(b.lat, b.lng, CH.lat, CH.lng) * 100) / 100
       : null;
-    buses[ppu] = { serv: r.serv ?? null, sent: r.sent, km: r.km ?? null, largo: r.largo ?? null, fin: r.fin ?? null, dCH };
+    buses[ppu] = { serv: r.serv ?? null, sent: r.sent, km: r.km ?? null, largo: r.largo ?? null, fin: r.fin ?? null, ini: r.ini ?? null, dCH };
   }
   return { en, buses };
 }
