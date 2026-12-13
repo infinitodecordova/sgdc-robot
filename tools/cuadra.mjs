@@ -280,7 +280,9 @@ export function detectar({ buses, dhemax, sgdc = [], bitacora = {}, ahora, sgdcA
     // --- % inicial y final contra el consolidado (si el bus cargó una sola vez en el turno)
     if (c.enCurso || multicarga(ppu, c)) continue;
     const realIni = r.inicioSinDato ? null : (coincIni && coinciden ? gIni : c.si);
-    if (b.pctInicial != null && realIni != null && Math.abs(b.pctInicial - realIni) > TOL) {
+    // Si el SGDC de este bus calza con lo anotado (±TOL), el % inicial está bien: el `si` del cargador puede venir corrido.
+    const sgdcCalzaIni = sgdcDe(ppu, c).some((g) => g.socInicio != null && Math.abs(g.socInicio - b.pctInicial) <= TOL);
+    if (b.pctInicial != null && realIni != null && Math.abs(b.pctInicial - realIni) > TOL && !sgdcCalzaIni) {
       agregar({
         id: `PCT_INICIAL_${ppu}_${minutoDe(c.ini)}`, tipo: 'PCT_INICIAL', nivel: nivelDe(), ppu, pistola: c.pistola, iniMs: c.ini,
         propone: { pctInicial: realIni }, pruebas: base,
