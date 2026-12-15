@@ -1,0 +1,81 @@
+# Asistencia (Workera): baja las marcas del reloj control del equipo y las guarda en asistencia/{AAAA-MM}.
+# Solo a pedido (workflow_dispatch): lo lanza el vigilante SGDC (horas fijas y pedidos de la app) o el usuario. Sin cron ni encadenado.
+# Inputs opcionales: desde / hasta (AAAA-MM-DD; por defecto ayer y hoy en hora de Chile) y pedido (fecha del pedido en ms, 13 dígitos: deja el resultado en robot/pedidoAsistencia).
+# Secretos: FIREBASE_SERVICE_ACCOUNT, WORKERA_USUARIO, WORKERA_CLAVE, WORKERA_EQUIPO (JSON con ids y fichas) y, si la cuenta tiene varias empresas, WORKERA_EMPRESA.
+# El repo es público: el log solo lleva conteos (marcas, personas, días, meses), nunca fichas, nombres ni la clave.
+name: Asistencia (Workera)
+
+on:
+  workflow_dispatch:
+    inputs:
+      desde:
+        description: 'Desde (AAAA-MM-DD, opcional)'
+        required: false
+        default: ''
+      hasta:
+        description: 'Hasta (AAAA-MM-DD, opcional)'
+        required: false
+        default: ''
+      pedido:
+        description: 'Pedido de la app (fecha del pedido en ms, 13 dígitos; marca robot/pedidoAsistencia)'
+        required: false
+        default: ''
+
+# Una sola a la vez; la siguiente espera en cola.
+concurrency:
+  group: asistencia
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  asistencia:
+    # Solo en el repo de robots (público: Actions gratis). En otro repo (p. ej. la copia privada de la app) no corre.
+    if: github.repository == 'infinitodecordova/sgdc-robot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: ¿Hay clave?
+        id: clave
+        env:
+          HAY_CLAVE: ${{ secrets.WORKERA_USUARIO != '' && secrets.WORKERA_CLAVE != '' && secrets.WORKERA_EQUIPO != '' }}
+        run: |
+          if [ "$HAY_CLAVE" != "true" ]; then
+            echo "Faltan los secretos WORKERA_USUARIO / WORKERA_CLAVE / WORKERA_EQUIPO: no se lee."
+          else
+            echo "si=1" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v5
+        if: steps.clave.outputs.si == '1'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        if: steps.clave.outputs.si == '1'
+        with:
+          node-version: 22
+      - name: Instalar
+        if: steps.clave.outputs.si == '1'
+        working-directory: tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Bajar las marcas de Workera
+        if: steps.clave.outputs.si == '1'
+        working-directory: tools
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          WORKERA_USUARIO: ${{ secrets.WORKERA_USUARIO }}
+          WORKERA_CLAVE: ${{ secrets.WORKERA_CLAVE }}
+          WORKERA_EQUIPO: ${{ secrets.WORKERA_EQUIPO }}
+          WORKERA_EMPRESA: ${{ secrets.WORKERA_EMPRESA }}
+          DESDE: ${{ inputs.desde }}
+          HASTA: ${{ inputs.hasta }}
+          PEDIDO: ${{ inputs.pedido }}
+        run: |
+          ARGS=()
+          [ -n "$DESDE" ] && ARGS+=(--desde "$DESDE")
+          [ -n "$HASTA" ] && ARGS+=(--hasta "$HASTA")
+          if [ -n "$PEDIDO" ]; then
+            if [[ ! "$PEDIDO" =~ ^[0-9]{13}$ ]]; then echo "El input pedido debe ser la fecha del pedido en ms (13 dígitos)."; exit 1; fi
+            ARGS+=(--pedido "$PEDIDO")
+          fi
+          node asistencia_sync.mjs "${ARGS[@]}"
