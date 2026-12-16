@@ -35,6 +35,7 @@ import { Sincronizador } from './marquesinas_sincronizar.mjs';
 import { CORTE_MIN, SeguimientoCorte, aplicarCorteCompartido, leerCorteAbierto } from './patio_cortes.mjs';
 
 import { BASE } from './marquesinas_base.mjs';
+import { EscritorPatioRtdb } from './marquesinas_rtdb.mjs';
 export { BASE };
 const TERMINAL = 6; // Camilo Henríquez
 
@@ -387,7 +388,7 @@ async function anotarError(db, e) {
  * @param escala solo para pruebas: acelera todos los tiempos (0.01 = 100 veces más rápido)
  */
 export async function correrMarquesinas({
-  db = null, probar = false, crudo = [], cada = 30, minutos = 55, vueltas = null, respetarHorario = true, escala = 1,
+  db = null, rtdb = null, ServerValue = null, probar = false, crudo = [], cada = 30, minutos = 55, vueltas = null, respetarHorario = true, escala = 1,
 } = {}) {
   const T = {
     soc: ESCRITURA_SOC_MS * escala, control: ESCRITURA_CONTROL_MS * escala,
@@ -455,6 +456,9 @@ export async function correrMarquesinas({
   let firmaEscritaMenor = previo.pistolas ? firmaMenor(previo.pistolas) : null;
   let ultimaEscritura = aMs(previo.actualizado) ?? 0;
   let escrituras = 0;
+  // Patio en vivo en Realtime Database (copia de lo de Firestore; PATIO_RTDB=0 lo apaga). Nunca lanza.
+  const escritorRtdb = escribe && rtdb && ServerValue && process.env.PATIO_RTDB !== '0'
+    ? new EscritorPatioRtdb({ db: rtdb, ServerValue }) : null;
   let avisoTope = false;
 
   let token = null;
@@ -580,7 +584,12 @@ export async function correrMarquesinas({
         ultimaEscritura = ahoraMs;
         firmaEscritaImp = fImp;
         firmaEscritaMenor = fMenor;
-        console.log(`[${horaChile()}] ${resumen} · ESCRIBIÓ #${escrituras} (${motivo})`);
+        let textoRtdb = '';
+        if (escritorRtdb) {
+          const r = await escritorRtdb.escribir(pistolas, buses);
+          textoRtdb = r.ok ? ` · RTDB ok (~${(r.bytes / 1024).toFixed(1)} KB)` : ' · RTDB falló';
+        }
+        console.log(`[${horaChile()}] ${resumen} · ESCRIBIÓ #${escrituras} (${motivo})${textoRtdb}`);
       } else if (motivo) {
         // --probar: muestra qué haría, sin escribir.
         ultimaEscritura = ahoraMs;
@@ -643,6 +652,10 @@ export async function correrMarquesinas({
   const dur = Math.round((Date.now() - inicio) / T.min);
   console.log(`Marquesinas: fin de la corrida · ${n} lecturas en ${dur} min · ${escrituras} escrituras` +
     `${escribe ? '' : ' (simuladas, --probar)'}.`);
+  if (escritorRtdb) {
+    console.log(`RTDB: ${escritorRtdb.escrituras} escrituras, ~${(escritorRtdb.bytes / 1024).toFixed(1)} KB en total` +
+      `${escritorRtdb.fallos ? `, ${escritorRtdb.fallos} fallos` : ''}.`);
+  }
 }
 
 /// Una sola lectura (compatibilidad: así funcionaba antes).
@@ -672,19 +685,29 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       process.env.MARQ_CLAVE = await preguntar('Clave de marquesinas (no se ve): ', true);
     }
     let db = null;
+    let admin = null;
+    let rtdb = null;
+    let ServerValue = null;
     if (!probar) {
-      const admin = (await import('firebase-admin')).default;
+      admin = (await import('firebase-admin')).default;
       const cred = process.env.FIREBASE_SERVICE_ACCOUNT
         ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
         : JSON.parse(readFileSync(llave ?? 'serviceAccount.json', 'utf8'));
-      admin.initializeApp({ credential: admin.credential.cert(cred) });
+      admin.initializeApp({
+        credential: admin.credential.cert(cred),
+        databaseURL: 'https://semaforo-ch-stu-default-rtdb.firebaseio.com',
+      });
       db = admin.firestore();
+      if (process.env.PATIO_RTDB !== '0') {
+        rtdb = admin.database();
+        ServerValue = admin.database.ServerValue;
+      }
     }
     try {
       const crudo = valor('--crudo') ? valor('--crudo').split(',') : [];
       if (loop) {
         await correrMarquesinas({
-          db, probar, crudo,
+          db, rtdb, ServerValue, probar, crudo,
           cada: Math.max(10, Number(valor('--cada')) || 30),
           minutos: Math.max(1, Math.min(58, Number(valor('--minutos')) || 55)),
           respetarHorario: !siempre,
@@ -693,13 +716,15 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
         // Sin --loop: --vueltas N lecturas, una por minuto (como antes); sin nada, una sola.
         const v = Number(valor('--vueltas')) || 1;
         await correrMarquesinas({
-          db, probar, crudo, cada: 60, minutos: 5, vueltas: Math.max(1, Math.min(5, v)), respetarHorario: false,
+          db, rtdb, ServerValue, probar, crudo, cada: 60, minutos: 5, vueltas: Math.max(1, Math.min(5, v)), respetarHorario: false,
         });
       }
     } catch (e) {
       console.error('Falló marquesinas:', e.message);
       await anotarError(db, e);
+      await admin?.app().delete().catch(() => {}); // cierra RTDB (si no, Node no sale)
       process.exit(1);
     }
+    await admin?.app().delete().catch(() => {}); // éxito: sin esto la conexión de RTDB deja el proceso colgado
   })();
 }
