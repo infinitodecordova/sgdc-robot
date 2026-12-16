@@ -7,10 +7,13 @@
 // Modo loop (workflow marquesinas.yml): lee cada 30 s durante ~55 min o hasta que termine la
 // ventana de turno (08:15–18:15 y 21:45–07:45, hora de Chile). Fuera de horario sale al tiro.
 //   node marquesinas_sync.mjs --loop --cada 30
-// Escribe en Firestore AL TIRO si cambia algo importante (estado de una pistola, bus que se conecta
+// Decide escribir AL TIRO si cambia algo importante (estado de una pistola, bus que se conecta
 // o desconecta, motivo de deshabilitada); si solo cambia SoC/tiempo/temperatura, máximo una vez cada
 // 2 min; y una escritura de control cada 5 min aunque no cambie nada (la app da el patio por
-// desactualizado a los 20 min). Tope: ~150 escrituras por corrida; pasado el tope, cada 2 min.
+// desactualizado a los 20 min). Tope: ~150 decisiones por corrida; pasado el tope, cada 2 min.
+// Cada decisión escribe Realtime Database (/patio). Firestore (marquesinas/estado) escribe en cada decisión
+// (modo normal) o, con config/app.patioRtdb encendido y RTDB al día, solo cada 5 min como respaldo
+// (patio_respaldo.mjs). Si RTDB falla, esa misma decisión también escribe Firestore.
 //
 // Probar en el PC (no sube nada; si faltan, pide usuario y clave):
 //   node marquesinas_sync.mjs --probar                       una lectura
@@ -36,6 +39,7 @@ import { CORTE_MIN, SeguimientoCorte, aplicarCorteCompartido, leerCorteAbierto }
 
 import { BASE } from './marquesinas_base.mjs';
 import { EscritorPatioRtdb } from './marquesinas_rtdb.mjs';
+import { debeAvisarFirestore, debeEscribirFirestore, debeForzarPorCambioDeModo, debeRespaldarFirestore, decisionHecha, enModoRespaldo } from './patio_respaldo.mjs';
 export { BASE };
 const TERMINAL = 6; // Camilo Henríquez
 
@@ -460,6 +464,29 @@ export async function correrMarquesinas({
   const escritorRtdb = escribe && rtdb && ServerValue && process.env.PATIO_RTDB !== '0'
     ? new EscritorPatioRtdb({ db: rtdb, ServerValue }) : null;
   let avisoTope = false;
+  // Respaldo de Firestore: lee config/app.patioRtdb con un onSnapshot (1 lectura al abrir + 1 por cambio). Desconocido = normal.
+  let patioRtdb = null;
+  let rtdbOk = null; // resultado de la última escritura RTDB
+  let ultimaFirestore = null; // ms de la última escritura buena de Firestore en esta corrida
+  let escriturasFs = 0;
+  let fallosFs = 0; // fallas seguidas de Firestore
+  let avisoFs = false; // aviso en errores: máx. 1 por corrida
+  let modoRespaldo = false;
+  let desuscribirApp = () => {};
+  if (escritorRtdb) {
+    let avisoErrApp = false;
+    try {
+      desuscribirApp = db.doc('config/app').onSnapshot(
+        (snap) => { patioRtdb = snap.exists ? snap.data()?.patioRtdb === true : false; },
+        (e) => {
+          patioRtdb = null;
+          if (!avisoErrApp) { avisoErrApp = true; console.warn(`Marquesinas: no se pudo leer config/app (Firestore en modo normal): ${String(e?.code ?? 'error').slice(0, 40)}`); }
+        },
+      );
+    } catch (e) {
+      console.warn(`Marquesinas: no se pudo abrir config/app (Firestore en modo normal): ${String(e?.code ?? 'error').slice(0, 40)}`);
+    }
+  }
 
   let token = null;
   let fallosLogin = 0;
@@ -553,7 +580,10 @@ export async function correrMarquesinas({
       const desdeUltima = ahoraMs - ultimaEscritura;
       let motivo = null;
       let espera = '';
-      if (escrituras >= TOPE_ESCRITURAS) {
+      if (debeForzarPorCambioDeModo({ modoRespaldo, patioRtdb })) {
+        // El interruptor dejó el respaldo: Firestore se actualiza ya (una sola escritura, aunque pase el tope).
+        motivo = 'modo normal (el interruptor ya no está encendido)';
+      } else if (escrituras >= TOPE_ESCRITURAS) {
         if (!avisoTope) {
           console.log(`[${horaChile()}] Marquesinas: llegó al tope de ${TOPE_ESCRITURAS} escrituras; desde ahora escribe cada 2 min.`);
           avisoTope = true;
@@ -566,6 +596,8 @@ export async function correrMarquesinas({
         }
       } else if (cambioImp) {
         motivo = `cambio de estado: ${describirCambios(firmaEscritaImp, fImp).join(', ')}`;
+      } else if (debeRespaldarFirestore({ modoRespaldo, ultimaFirestoreMs: ultimaFirestore, ahoraMs })) {
+        motivo = 'respaldo Firestore (5 min)';
       } else if (cambioMenor && desdeUltima >= T.soc) {
         motivo = 'SoC';
       } else if (desdeUltima >= T.control) {
@@ -575,21 +607,53 @@ export async function correrMarquesinas({
       }
 
       if (motivo && escribe) {
-        await refEstado.set({
-          pistolas,
-          buses: paraFirestore(buses, FS.Timestamp),
-          actualizado: FS.FieldValue.serverTimestamp(),
-        });
         escrituras++;
-        ultimaEscritura = ahoraMs;
-        firmaEscritaImp = fImp;
-        firmaEscritaMenor = fMenor;
+        // RTDB siempre (si hay escritor); una falla de un lado no impide el otro.
         let textoRtdb = '';
         if (escritorRtdb) {
           const r = await escritorRtdb.escribir(pistolas, buses);
+          rtdbOk = r.ok;
           textoRtdb = r.ok ? ` · RTDB ok (~${(r.bytes / 1024).toFixed(1)} KB)` : ' · RTDB falló';
         }
-        console.log(`[${horaChile()}] ${resumen} · ESCRIBIÓ #${escrituras} (${motivo})${textoRtdb}`);
+        const estado = { patioRtdb, rtdbOk, hayEscritor: !!escritorRtdb };
+        const respaldo = enModoRespaldo(estado);
+        if (respaldo !== modoRespaldo) {
+          modoRespaldo = respaldo;
+          console.log(`[${horaChile()}] Marquesinas: ${respaldo ? 'Firestore en modo respaldo (cada 5 min)' : 'Firestore en modo normal'}`);
+        }
+        let textoFs = '';
+        let fsOk = null;
+        if (debeEscribirFirestore({ ...estado, ultimaFirestoreMs: ultimaFirestore, ahoraMs })) {
+          try {
+            await refEstado.set({
+              pistolas,
+              buses: paraFirestore(buses, FS.Timestamp),
+              actualizado: FS.FieldValue.serverTimestamp(),
+            });
+            ultimaFirestore = ahoraMs;
+            escriturasFs++;
+            fsOk = true;
+            fallosFs = 0;
+          } catch (e) {
+            fsOk = false;
+            fallosFs++;
+            textoFs = ' · Firestore falló';
+            console.warn(`[${horaChile()}] Marquesinas: falló la escritura en Firestore (${String(e?.code ?? 'error').slice(0, 40)})`);
+          }
+        } else {
+          textoFs = ' · Firestore: respaldo, no escribe';
+        }
+        // Si no salió bien en ningún lado, no se da por escrito: se reintenta en la próxima lectura.
+        if (decisionHecha({ rtdbOk: escritorRtdb ? rtdbOk : null, fsOk })) {
+          ultimaEscritura = ahoraMs;
+          firmaEscritaImp = fImp;
+          firmaEscritaMenor = fMenor;
+        }
+        if (!avisoFs && debeAvisarFirestore({ fallosFs, respaldo, rtdbOk: escritorRtdb ? rtdbOk : null, fsOk })) {
+          avisoFs = true;
+          await anotarError(db, new Error('Marquesinas: no se pudo escribir marquesinas/estado en Firestore (fallas seguidas o RTDB también falló).'));
+        }
+        console.log(`[${horaChile()}] ${resumen} · ESCRIBIÓ #${escrituras} (${motivo})${textoRtdb}${textoFs}`);
       } else if (motivo) {
         // --probar: muestra qué haría, sin escribir.
         ultimaEscritura = ahoraMs;
@@ -630,6 +694,7 @@ export async function correrMarquesinas({
       // Con una sola lectura pedida (sin --loop) se avisa al tiro, como antes.
       const ultima = vueltas != null && n >= vueltas && !(e.vencido && fallosLectura === 1);
       if (fatal || ultima) {
+        desuscribirApp();
         await terminarCorte();
         await guardarCurva('antes de salir').catch(() => {});
         await bitacora.flush(Date.now(), true);
@@ -644,6 +709,7 @@ export async function correrMarquesinas({
     await new Promise((r) => setTimeout(r, Math.max(0, T.cada - (Date.now() - t0))));
   }
 
+  desuscribirApp();
   marcador?.detener();
   sincronizador?.detener();
   await terminarCorte();
@@ -652,6 +718,9 @@ export async function correrMarquesinas({
   const dur = Math.round((Date.now() - inicio) / T.min);
   console.log(`Marquesinas: fin de la corrida · ${n} lecturas en ${dur} min · ${escrituras} escrituras` +
     `${escribe ? '' : ' (simuladas, --probar)'}.`);
+  if (escribe) {
+    console.log(`Firestore: ${escriturasFs} escrituras (${modoRespaldo ? 'respaldo cada 5 min' : 'normal'}).`);
+  }
   if (escritorRtdb) {
     console.log(`RTDB: ${escritorRtdb.escrituras} escrituras, ~${(escritorRtdb.bytes / 1024).toFixed(1)} KB en total` +
       `${escritorRtdb.fallos ? `, ${escritorRtdb.fallos} fallos` : ''}.`);
