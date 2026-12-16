@@ -17,7 +17,7 @@ import { escucharPedidoDuda } from './pedido_duda.mjs';
 import { escucharPedidoAsistencia, lanzarAsistenciaSiToca } from './pedido_asistencia.mjs';
 import { iniciarSemaforoVivo, lineaSemaforoVivo } from './semaforo_vivo.mjs';
 import { leerFlota } from './flota_ppus.mjs';
-import { corridaActiva, lanzarWorkflow } from './github_respaldo.mjs';
+import { limpiarColgadas, lanzarWorkflow } from './github_respaldo.mjs';
 import { SeguimientoCorte, aplicarCorteCompartido, leerCorteAbierto } from './patio_cortes.mjs';
 import { sondear } from './patio_sonda.mjs';
 
@@ -640,15 +640,29 @@ const ROBOTS_EN_VIVO = [
   ['sinoptico.yml', () => true],
 ];
 
-/// Lanza los robots en vivo que no estén corriendo ni en cola. Devuelve los que lanzó.
+const estadoEnVivo = {}; // por workflow: { cancelados, ultimo } (corridas ya canceladas y último lanzamiento)
+
+/// Lanza los robots en vivo que no estén corriendo ni en cola. Una corrida colgada (runner perdido, paso pasado de su
+/// timeout) se cancela y se lanza otra. Devuelve los textos de lo que hizo.
 async function revisarRobotsEnVivo() {
   if (!process.env.GH_TOKEN || !process.env.GITHUB_REPOSITORY) return [];
   const lanzados = [];
   for (const [wf, enHorario] of ROBOTS_EN_VIVO) {
-    if (!enHorario()) continue;
-    if (await corridaActiva(wf)) continue;
-    await lanzarWorkflow(wf);
-    lanzados.push(wf);
+    try {
+      if (!enHorario()) continue;
+      const est = (estadoEnVivo[wf] ??= {});
+      const { quedan, colgadas } = await limpiarColgadas(wf, est);
+      for (const x of colgadas) console.log(`Respaldo: ${x.forzada ? 'forcé la cancelación de' : 'cancelé'} ${wf} colgada (paso '${x.paso}' lleva ${x.min} min)`);
+      if (quedan.length) continue; // otra corrida andando o en cola: al cancelar la colgada, esa sigue sola
+      // Tras cancelar, GitHub tarda en sacar la corrida colgada: no lanzar otra si ya lancé hace < 10 min.
+      if (est.ultimo != null && Date.now() - est.ultimo < 10 * 60000) continue;
+      await lanzarWorkflow(wf);
+      est.ultimo = Date.now();
+      const x = colgadas[0];
+      lanzados.push(x ? `${wf} (cancelé una colgada: paso '${x.paso}' lleva ${x.min} min, y lancé otra)` : `${wf} (no estaba corriendo)`);
+    } catch (e) {
+      console.warn(`Respaldo de ${wf}: no se pudo revisar (${recorteSeguro(e.message)})`);
+    }
   }
   return lanzados;
 }
@@ -807,7 +821,7 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
       revisoEnVivo = Date.now();
       try {
         const l = await revisarRobotsEnVivo();
-        if (l.length) hizo.push(`lanzó ${l.join(' y ')} (no estaba corriendo)`);
+        if (l.length) hizo.push(`lanzó ${l.join(' y ')}`);
       } catch (e) {
         console.warn(`[${h.texto}] No se pudo revisar los robots en vivo (patio, digiCAR, planillón):`, e.message);
       }

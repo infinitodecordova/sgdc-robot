@@ -40,6 +40,86 @@ export async function corridaActiva(wf) {
   return hayCorridaActiva(corridas);
 }
 
+// ------------------------------------------------------------ Corridas colgadas (16-12)
+// GitHub puede dejar "in_progress" una corrida cuyo runner se perdió ("lost communication") mucho más allá de su
+// `timeout-minutes`. Se detecta por el paso en curso: lleva más que su timeout + margen.
+
+/// `timeout-minutes` de los pasos largos de cada workflow (copiados de .github/workflows/*.yml; mantenerlos iguales).
+export const TIMEOUT_PASO_MIN = {
+  'marquesinas.yml': { 'Leer el patio cada 30 s (~55 min)': 60, 'Encadenar la siguiente corrida si sigue el turno': 270 },
+  'digicar.yml': { 'digiCAR en vivo (cada 60 s, ~55 min)': 60, 'Encadenar la siguiente corrida (24/7)': 270 },
+  'planillon.yml': { 'Leer el planillón cada 3 min (~55 min)': 60, 'Encadenar la siguiente corrida': 270 },
+  'sinoptico.yml': { 'Leer el Sinóptico cada 3 min (~55 min)': 60, 'Encadenar la siguiente corrida': 270 },
+  'dhemax.yml': { 'Leer Dhemax cada 60 s (~55 min)': 60, 'Encadenar la siguiente corrida': 270 },
+  'sgdc.yml': {
+    'Vigilar los Power BI (~55 min)': 60,
+    'Traer SGDC y buses en taller (una pasada, pedida a mano)': 60,
+    'Encadenar la siguiente corrida': 270,
+  },
+};
+/// `timeout-minutes` del job (todos 330).
+export const TIMEOUT_JOB_MIN = 330;
+export const MARGEN_COLGADA_MIN = 10;
+
+/// Decisión pura: ¿la corrida está colgada? Solo `in_progress` (en cola nunca). `jobs` = `jobs[]` de
+/// GET /actions/runs/{id}/jobs. Devuelve { paso, min } o null. Orden de reglas: paso en curso con su timeout (+10 min);
+/// si el paso no está en la tabla, el del job (+10); sin pasos en curso, el job entero; si no se puede medir, null
+/// (queda la regla de 6 h de `hayCorridaActiva`).
+export function corridaColgada(corrida, jobs, ahora = Date.now(), wf = null) {
+  if (corrida?.status !== 'in_progress') return null;
+  const archivo = wf ?? String(corrida.path ?? '').split('/').pop();
+  const tabla = TIMEOUT_PASO_MIN[archivo] ?? {};
+  for (const job of jobs ?? []) {
+    if (job?.status !== 'in_progress') continue;
+    const jobIni = job.started_at ? Date.parse(job.started_at) : NaN;
+    const pasos = (job.steps ?? []).filter((x) => x?.status === 'in_progress' && x.started_at);
+    for (const paso of pasos) {
+      const ini = Date.parse(paso.started_at);
+      if (!Number.isFinite(ini)) continue;
+      const limite = (tabla[paso.name] ?? TIMEOUT_JOB_MIN) + MARGEN_COLGADA_MIN;
+      const min = Math.floor((ahora - ini) / 60000);
+      if (min > limite) return { paso: paso.name, min };
+    }
+    if (!pasos.length && Number.isFinite(jobIni)) {
+      const min = Math.floor((ahora - jobIni) / 60000);
+      if (min > TIMEOUT_JOB_MIN + MARGEN_COLGADA_MIN) return { paso: '(job)', min };
+    }
+  }
+  return null;
+}
+
+/// Corridas activas del workflow, cancelando las colgadas (cancel; si ya se había intentado, force-cancel).
+/// `estado.cancelados` ({ id: true }) recuerda las que ya se cancelaron. Devuelve { quedan, colgadas: [{ id, paso, min, forzada }] }
+/// donde `quedan` = corridas activas que NO están colgadas. Llamada extra solo por corrida in_progress (1 `jobs`).
+export async function limpiarColgadas(wf, estado = {}, ahora = Date.now()) {
+  const { workflow_runs: corridas = [] } = await github(`/actions/workflows/${wf}/runs?per_page=30`);
+  const activas = corridas.filter((c) => hayCorridaActiva([c], ahora));
+  const quedan = [];
+  const colgadas = [];
+  estado.cancelados ??= {};
+  for (const c of activas) {
+    let col = null;
+    if (c.status === 'in_progress') {
+      try {
+        const { jobs = [] } = await github(`/actions/runs/${c.id}/jobs?per_page=10`);
+        col = corridaColgada(c, jobs, ahora, wf);
+      } catch (e) {
+        console.warn(`Respaldo de ${wf}: no se pudieron leer los pasos (${recorteSeguro(e.message)})`);
+      }
+    }
+    if (!col) { quedan.push(c); continue; }
+    const forzada = Boolean(estado.cancelados[c.id]);
+    try {
+      await github(`/actions/runs/${c.id}/${forzada ? 'force-cancel' : 'cancel'}`, { method: 'POST' });
+      estado.cancelados[c.id] = true;
+    } catch (e) {
+      console.warn(`Respaldo de ${wf}: no se pudo cancelar la corrida colgada (${recorteSeguro(e.message)})`);
+    }
+    colgadas.push({ id: c.id, ...col, forzada });
+  }
+  return { quedan, colgadas };
+}
+
 /// Lanza un workflow en main, con inputs opcionales.
 export async function lanzarWorkflow(wf, inputs = null) {
   await github(`/actions/workflows/${wf}/dispatches`, {
@@ -63,8 +143,11 @@ export async function respaldarWorkflow(wf, inputs, estado, { cadaMin = 5, ahora
   if (estado.reviso != null && ahora - estado.reviso < cadaMin * 60000) return false;
   estado.reviso = ahora;
   try {
-    const { workflow_runs: corridas = [] } = await github(`/actions/workflows/${wf}/runs?per_page=30`);
-    if (!debeLanzar({ corridas, ultimoLanzamiento: estado.ultimo ?? null, ahora })) return false;
+    const { quedan, colgadas } = await limpiarColgadas(wf, estado, ahora);
+    for (const x of colgadas) {
+      console.log(`Respaldo: cancelé ${wf} colgada (paso '${x.paso}' lleva ${x.min} min${x.forzada ? ', forzada' : ''})`);
+    }
+    if (!debeLanzar({ corridas: quedan, ultimoLanzamiento: estado.ultimo ?? null, ahora })) return false;
     await lanzarWorkflow(wf, inputs);
     estado.ultimo = ahora;
     return true;
