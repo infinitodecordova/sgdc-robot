@@ -15,11 +15,12 @@
 //   Para DESBLOQUEAR (tras revisar/cambiar el secreto WORKERA_CLAVE): borrar el documento `privado/pausa_workera` (consola de
 //   Firebase o un script local con serviceAccount). Si no se puede guardar la pausa, la corrida sale con código 3.
 //   Si no se puede LEER la pausa, no entra (falla cerrado). Avisos en `errores` máx. 1 por hora.
-// Escritura: una transacción por mes afectado sobre `asistencia/{mes}` con aplicarRango (nunca toca `justificaciones`).
+// Escritura: una transacción por mes afectado sobre `asistencia/{mes}` con aplicarRango (nunca toca `justificaciones`) y, en la
+// misma transacción, la copia por persona `asistencia/{mes}/personas/{id}` (la lee su dueño; ver tasks/plan-marcas-bombero.md).
 // El log de GitHub es público: solo conteos (marcas, personas, días, meses), nunca fichas, nombres, ids ni la clave.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { aplicarRango, leerCsvWorkera, marcasPorPersona, separarPorMes } from './asistencia_marcas.mjs';
+import { aplicarRango, copiaDePersona, idCopiaValido, leerCsvWorkera, marcasPorPersona, separarPorMes } from './asistencia_marcas.mjs';
 import { ClienteWorkera, LoginRechazado, Red, Respuesta } from './workera_api.mjs';
 import { recorteSeguro } from './log_seguro.mjs';
 import { diaChile } from './planillon_icr.mjs';
@@ -94,6 +95,7 @@ export function lineasProbar(porPersona) {
 export function textoSeguro(mensaje, env = process.env, max = 100) {
   let t = String(mensaje ?? '');
   for (const s of [env.WORKERA_CLAVE, env.WORKERA_USUARIO]) if (s) t = t.split(s).join('[oculto]');
+  t = t.replace(/personas\/[^\s/'"`]+/g, 'personas/[oculto]'); // ruta de una copia (id de persona): antes de recortar
   return recorteSeguro(t, max)
     .replace(/`[^`]*`/g, '[oculto]') // texto entre backticks (ids, nombres)
     .replace(/\b[a-z]+-[a-z-]+\b/g, '[oculto]') // slugs de persona (ana-perez)
@@ -152,21 +154,53 @@ export function textoHoraChile(d = new Date()) {
 }
 
 /// Guarda lo nuevo en los meses afectados (una transacción por mes). Devuelve la lista de meses escritos.
-export async function guardarMeses(db, FS, porPersona, desde, hasta, ahora = new Date()) {
+/// En la misma transacción regenera la copia de cada persona con marcas o justificaciones (`asistencia/{mes}/personas/{id}`,
+/// set completo): el bombero lee solo la suya. Se regeneran aunque las marcas no cambien (así se corrigen solas). `info.copias`
+/// = cuántas copias se escribieron (solo conteo: el log es público).
+export async function guardarMeses(db, FS, porPersona, desde, hasta, ahora = new Date(), info = {}) {
   const escritos = [];
+  info.copias = 0;
+  info.copiasSaltadas = 0;
   for (const [mes, delMes] of Object.entries(separarPorMes(porPersona))) {
     const ref = db.doc(`asistencia/${mes}`);
+    let copias = 0, saltadas = 0;
     await db.runTransaction(async (tx) => {
-      const previo = (await tx.get(ref)).data() ?? null;
+      copias = 0;
+      saltadas = 0;
+      const previo = (await tx.get(ref)).data() ?? null; // única lectura: todas las escrituras van después
       const r = aplicarRango(previo ?? { mes }, delMes, desde, hasta);
-      if (!r.cambio) return;
-      if (Object.keys(r.doc.marcas).length > MAX_PERSONAS_DOC || Buffer.byteLength(JSON.stringify(r.doc)) > MAX_BYTES_DOC) {
-        throw new Error('el documento de asistencia queda demasiado grande; no se escribe');
+      let doc = r.doc;
+      let escribeMes = false;
+      if (r.cambio) {
+        if (Object.keys(r.doc.marcas).length > MAX_PERSONAS_DOC || Buffer.byteLength(JSON.stringify(r.doc)) > MAX_BYTES_DOC) {
+          throw new Error('el documento de asistencia queda demasiado grande; no se escribe');
+        }
+        // merge: solo cambian mes/fuente/actualizado/marcas; `justificaciones` no se toca
+        doc = { ...r.doc, mes, fuente: 'robot', actualizado: textoHoraChile(ahora) };
+        tx.set(ref, { mes, fuente: 'robot', actualizado: doc.actualizado, marcas: r.doc.marcas }, { merge: true });
+        escribeMes = true;
       }
-      // merge: solo cambian mes/fuente/actualizado/marcas; `justificaciones` no se toca
-      tx.set(ref, { mes, fuente: 'robot', actualizado: textoHoraChile(ahora), marcas: r.doc.marcas }, { merge: true });
-      escritos.push(mes);
+      const idsDe = (d) => [
+        ...Object.keys(d?.marcas ?? {}),
+        ...Object.keys(d?.justificaciones ?? {}).map((k) => k.split('|')[0]).filter(Boolean),
+      ];
+      const enPrevio = new Set(idsDe(previo));
+      const ids = new Set([...idsDe(doc), ...enPrevio]);
+      for (const id of ids) {
+        if (!idCopiaValido(id)) { // un id raro rompería la ruta y haría fallar todo el mes: se salta (solo conteo, sin el id)
+          saltadas++;
+          continue;
+        }
+        const copia = copiaDePersona({ ...doc, mes }, id);
+        // quien tenía datos y quedó sin nada: copia vacía (set completo), para que no quede un dato desfasado
+        if (!enPrevio.has(id) && !copia.marcas.length && !Object.keys(copia.justificaciones).length) continue;
+        tx.set(db.doc(`asistencia/${mes}/personas/${id}`), copia); // set completo, sin merge
+        copias++;
+      }
+      if (escribeMes) escritos.push(mes);
     });
+    info.copias += copias;
+    info.copiasSaltadas += saltadas;
   }
   return escritos;
 }
@@ -231,9 +265,10 @@ export async function correrAsistencia({
       for (const l of lineasProbar(porPersona)) log(l);
     }
     let escritos = [];
-    if (escribe) escritos = await guardarMeses(db, FS, porPersona, rango.desde, rango.hasta, ahora());
+    const info = { copias: 0 };
+    if (escribe) escritos = await guardarMeses(db, FS, porPersona, rango.desde, rango.hasta, ahora(), info);
     const meses = Object.keys(separarPorMes(porPersona)).sort().join(',') || '-';
-    log(`Workera: marcas=${r.marcas} personas=${r.personas} días=${r.dias} meses=${meses} escrito=${escritos.length ? 'sí' : 'no'}`);
+    log(`Workera: marcas=${r.marcas} personas=${r.personas} días=${r.dias} meses=${meses} escrito=${escritos.length ? 'sí' : 'no'} copias=${info.copias}${info.copiasSaltadas ? ` saltadas=${info.copiasSaltadas}` : ''}`);
     return fin({ ok: true, marcas: r.marcas, escrito: escritos.length > 0, mensaje: '' });
   } catch (e) {
     if (e instanceof LoginRechazado) {

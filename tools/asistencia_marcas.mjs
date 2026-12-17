@@ -114,3 +114,29 @@ export function aplicarRangoPorMes(docs, nuevas, desde, hasta) {
   }
   return out;
 }
+
+/// ¿Sirve como id de documento (`asistencia/{mes}/personas/{id}`)? Los ids reales son slugs (letras, números y guiones, ver
+/// `idPersona` de compartido); esto rechaza vacío, '.', '..' y cualquier '/' que rompería la ruta de la transacción.
+export const idCopiaValido = (id) => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(id);
+
+const texto = (v) => (typeof v === 'string' ? v : '');
+
+/// Copia por persona de un documento de mes: `asistencia/{mes}/personas/{id}` = {mes, id, actualizado, marcas, justificaciones}
+/// con solo lo de `id` (las justificaciones cuya clave empieza con 'id|': 'juan' no toma 'juan-perez|…'). Espejo de
+/// `copiaDePersona` de compartido (asistencia_doc.dart); se prueban con el mismo fixture. No modifica `docMes`.
+/// Normaliza como Dart (`MarcaGuardada.fromMap`, `Justificacion.fromMap`): marca sin `f` texto se salta, `e` = `e === true`,
+/// justificación sin `en` texto se salta, campos de texto ausentes = ''. Nunca deja `undefined` (el admin SDK lo rechaza).
+export function copiaDePersona(docMes, id) {
+  const d = docMes ?? {};
+  const marcas = [];
+  if (Object.hasOwn(d.marcas ?? {}, id) && Array.isArray(d.marcas[id])) {
+    for (const x of d.marcas[id]) if (typeof x?.f === 'string') marcas.push({ f: x.f, e: x.e === true });
+  }
+  const justificaciones = {};
+  for (const [k, v] of Object.entries(d.justificaciones ?? {})) {
+    if (k.startsWith(`${id}|`) && typeof v?.en === 'string') {
+      justificaciones[k] = { texto: texto(v.texto), porNombre: texto(v.porNombre), en: v.en };
+    }
+  }
+  return { mes: d.mes ?? '', id, actualizado: d.actualizado ?? null, marcas, justificaciones };
+}
