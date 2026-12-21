@@ -20,6 +20,7 @@ import { leerFlota } from './flota_ppus.mjs';
 import { limpiarColgadas, lanzarWorkflow } from './github_respaldo.mjs';
 import { SeguimientoCorte, aplicarCorteCompartido, leerCorteAbierto } from './patio_cortes.mjs';
 import { sondear } from './patio_sonda.mjs';
+import { traerHistorial } from './taller_historial.mjs';
 
 const TERMINAL = 'Camilo Henriquez';
 const aqui = dirname(fileURLToPath(import.meta.url));
@@ -30,6 +31,10 @@ const C = JSON.parse(readFileSync(join(aqui, 'sgdc_consultas.json'), 'utf8'));
 // MISMA escritura de siempre; el historial previo se lee una sola vez (al arrancar `vigilar`) y queda en memoria.
 let historialSgdc = null; // null = todavía no se ha leído
 let historialTaller = null;
+// Resumen de ingresos a taller y su hash (taller/flota.resumen / historialHash): se toman del documento que ya se lee
+// al arrancar y se conservan si el historial falla. undefined = todavía no se ha leído.
+let resumenTaller;
+let hashTaller;
 
 /// Agrega `nueva` (texto "AAAA-MM-DD HH:mm:ss", Date o Timestamp) al historial: sin repetidos, ordenado,
 /// solo las últimas `max`. Devuelve un arreglo nuevo; si `nueva` no sirve, el historial queda igual.
@@ -119,9 +124,10 @@ const num = (v) => {
 };
 
 // ------------------------------------------------------------ Consultar Power BI
-async function consultar(cuerpo, origen = C) {
+async function consultar(cuerpo, origen = C, esperaMs = 0) {
   const r = await fetch(origen.url, {
     method: 'POST',
+    signal: esperaMs ? AbortSignal.timeout(esperaMs) : undefined,
     headers: {
       'Content-Type': 'application/json;charset=UTF-8',
       Accept: 'application/json',
@@ -404,17 +410,60 @@ async function sincronizarTaller(probar) {
   const n = Object.keys(buses).length;
   console.log(`Taller: ${filas.length} buses del terminal en el reporte, ${n} del semáforo en taller ` +
     `(datos: ${datos?.toLocaleString('es-CL', { timeZone: 'America/Santiago' }) ?? '?'})`);
+  // Historial de ingresos a taller (90 días): una falla o respuesta vacía no frena lo de siempre.
+  const ppusHist = flota ?? new Set(filas.map((f) => ppuClave(f['stp_portal buses_inventario.PPU1'])).filter(Boolean));
+  const hist = await traerHistorial({
+    T, flota: ppusHist, enTaller: new Set(Object.keys(buses)),
+    consultar: async (c) => decodificar(await consultar(c, T, 20000)),
+  });
+  if (!hist.ok) console.warn(`Taller historial: no se pudo traer (${recorteSeguro(hist.motivo)}), queda lo anterior`);
   if (probar) {
     for (const [ppu, b] of Object.entries(buses)) {
       console.log(' ', ppu, b.estado, '·', b.detalle, '· ingresó',
         b.ingreso?.toLocaleString('es-CL', { timeZone: 'America/Santiago' }));
     }
+    if (hist.ok) console.log(`Taller historial: ${hist.n} ingresos de ${hist.buses} buses (90 días), ${(hist.json.length / 1024).toFixed(0)} KB`);
     return;
   }
-  const { FieldValue } = await import('firebase-admin/firestore');
-  if (historialTaller == null) historialTaller = (await db.doc('taller/flota').get()).data()?.historialDatos ?? [];
+  const { FieldValue, Timestamp } = await import('firebase-admin/firestore');
+  if (historialTaller == null || resumenTaller === undefined) {
+    const previo = (await db.doc('taller/flota').get()).data();
+    historialTaller = previo?.historialDatos ?? [];
+    resumenTaller = previo?.resumen ?? null;
+    hashTaller = previo?.historialHash ?? null;
+  }
+  if (hist.ok) {
+    if (hist.hash === hashTaller) {
+      resumenTaller = hist.resumen;
+      console.log(`Taller historial: ${hist.n} ingresos de ${hist.buses} buses (90 días), sin cambios`);
+    } else {
+      try {
+        // Primero el historial; si falla, no se guarda el hash nuevo en taller/flota (así se reintenta).
+        await db.doc('taller/historial').set({
+          datos: hist.json, desde: Timestamp.fromMillis(hist.desdeMs), n: hist.n, actualizado: FieldValue.serverTimestamp(),
+        });
+        resumenTaller = hist.resumen;
+        hashTaller = hist.hash;
+        console.log(`Taller historial: ${hist.n} ingresos de ${hist.buses} buses (90 días), guardado`);
+      } catch (e) {
+        console.warn(`Taller historial: no se pudo guardar (${recorteSeguro(e.message)})`);
+      }
+    }
+  }
   historialTaller = agregarHistorial(historialTaller, datos);
-  await db.doc('taller/flota').set({ buses, datos, historialDatos: historialTaller, actualizado: FieldValue.serverTimestamp() });
+  const doc = { buses, datos, historialDatos: historialTaller, actualizado: FieldValue.serverTimestamp() };
+  if (resumenTaller != null) doc.resumen = resumenTaller;
+  if (hashTaller != null) doc.historialHash = hashTaller;
+  try {
+    await db.doc('taller/flota').set(doc);
+  } catch (e) {
+    // Lo de siempre no puede quedar sin guardar por el resumen: se reintenta una vez sin resumen ni hash.
+    if (!('resumen' in doc) && !('historialHash' in doc)) throw e;
+    console.warn(`Taller: no se pudo guardar con el resumen del historial (${recorteSeguro(e.message)}); se reintenta sin él`);
+    delete doc.resumen;
+    delete doc.historialHash;
+    await db.doc('taller/flota').set(doc);
+  }
   console.log(`Taller: ${n} buses guardados en Firestore.`);
 }
 
@@ -732,6 +781,8 @@ async function vigilar({ minutos = 55, cadaMin = 2, escala = 1 } = {}) {
   let ultTaller = docTaller?.datos?.toMillis?.() ?? null;
   historialSgdc = docSgdc?.historialDatos ?? [];
   historialTaller = docTaller?.historialDatos ?? [];
+  resumenTaller = docTaller?.resumen ?? null;
+  hashTaller = docTaller?.historialHash ?? null;
   let sgdc = null; // última pasada del SGDC (cargas en memoria)
   let horaSync = 0;
   let tickHecho = null; // hora en que ya se hizo la pasada de las :40
