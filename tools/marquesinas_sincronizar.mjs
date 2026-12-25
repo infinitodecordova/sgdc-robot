@@ -21,6 +21,11 @@
 //    Si Dhemax aún no confirmó (null) se revisa de nuevo a los 4 y 7 min y se actualiza (avisa si llega `confirmado: false`).
 //    `sgdc` es null si la sincronización fue omitida/no existe (interruptor apagado, SGDC caído): ahí no hay aviso de SGDC.
 //    No manda nada y no depende del interruptor. NO se manda una segunda orden de inicio: solo se verifica.
+//
+// Pedidos del inicio automático (`por: 'robot'`, inicio_auto.mjs; 25-12): sincroniza solo cuando dhemax_comandos escribió
+// `confirmado: true` (nunca a los 15 s), hasta 5 min después de la orden; nunca reserva; con `confirmado: false` no hace
+// nada ni avisa (el aviso de agotado lo da inicio_auto); doble check solo confirmado y desde el paso de 4 min.
+// Los pedidos de personas no cambian.
 // Campos del pedido que escribe este robot: `sgdc` y `dobleCheck` (update de esos campos; el robot Dhemax nunca los toca).
 //
 // Lecturas de Firestore por pedido: ~2 (claim) + 3 (pausas) + 1 (topes) + 1 (doble check) + 1 (cierre) ; escrituras: ~4.
@@ -34,6 +39,7 @@ import { ClienteMarcar } from './marquesinas_marcar.mjs';
 
 export const ESPERA_SINCRONIZAR_MS = 15000; // desde que la orden salió a Dhemax
 export const EDAD_MAXIMA_MS = 3 * 60000; // después de esto ya no se sincroniza
+export const EDAD_MAXIMA_ROBOT_MS = 5 * 60000; // inicio automático: la confirmación llega 65–130 s después de la orden
 export const ESPERA_DOBLE_CHECK_MS = 150000; // el robot Dhemax confirma 1–2 pasadas (~65 s c/u) después de la orden
 // Pasos del doble check: si a los 2,5 min el robot Dhemax aún no confirmó (`confirmado` null) se revisa de nuevo a los 4 y a los 7 min.
 export const ESPERAS_DOBLE_CHECK_MS = [ESPERA_DOBLE_CHECK_MS, 4 * 60000, 7 * 60000];
@@ -47,6 +53,7 @@ const PPU = /^[A-Z0-9]{5,7}$/;
 const TEXTO_RED = 'Puede haberse enviado: revisa el patio antes de repetir';
 
 const ms = (v) => (v?.toMillis ? v.toMillis() : v instanceof Date ? v.getTime() : typeof v === 'number' ? v : null);
+const delRobot = (d) => d?.por === 'robot'; // inicio automático
 const textoError = (e) => (esErrorDeRed(e) || e?.name === 'TimeoutError' ? TEXTO_RED : recorteSeguro(e?.message ?? 'error', 80));
 
 /// Topes: 1 pedido por pistola cada 60 s y 20 por hora. Devuelve { ok, nuevo? }.
@@ -113,7 +120,8 @@ export class Sincronizador {
     if (!PISTOLAS.includes(d.pistola) || typeof d.ppu !== 'string' || !PPU.test(d.ppu)) return null;
     const fecha = ms(d.fecha);
     const en = ms(d.en);
-    return fecha == null || en == null ? null : { fecha, en, pistola: d.pistola, ppu: d.ppu, fuente: d.ppuFuente };
+    if (fecha == null || en == null) return null;
+    return { fecha, en, pistola: d.pistola, ppu: d.ppu, fuente: d.ppuFuente, robot: delRobot(d) };
   }
 
   /// Empieza a escuchar robot/pedidoDhemax (1 lectura + 1 por cambio). [leer] = lectura fresca de la página.
@@ -144,9 +152,13 @@ export class Sincronizador {
       this.hechos.add(clave);
       this.programar(() => this.#encolar(fn), Math.max(0, espera - edad));
     };
-    una(`p${v.fecha}`, datos.sgdc, ESPERA_SINCRONIZAR_MS, EDAD_MAXIMA_MS, () => this.sincronizar(ref, datos));
+    // Inicio automático: la señal para sincronizar es `confirmado` (llega por este mismo onSnapshot).
+    const [espera, maxima] = v.robot ? [0, EDAD_MAXIMA_ROBOT_MS] : [ESPERA_SINCRONIZAR_MS, EDAD_MAXIMA_MS];
+    const sinConfirmar = v.robot && datos.confirmado !== true;
+    una(`p${v.fecha}`, datos.sgdc || sinConfirmar, espera, maxima, () => this.sincronizar(ref, datos));
     const definitivo = datos.dobleCheck && datos.dobleCheck.dhemax != null; // con Dhemax ya confirmado no hay nada más que esperar
     ESPERAS_DOBLE_CHECK_MS.forEach((t, i) => {
+      if (v.robot && i === 0) return;
       una(`q${v.fecha}_${i}`, definitivo, t, EDAD_MAXIMA_DOBLE_CHECK_MS, () => this.revisar(ref, datos, i));
     });
   }
@@ -156,10 +168,10 @@ export class Sincronizador {
   /// Devuelve { que: 'nada' | 'temprano' | 'omitido' | 'ok' | 'error' }.
   async sincronizar(ref, datos) {
     const v = this.#validar(datos);
-    if (!v || datos.sgdc) return { que: 'nada' };
+    if (!v || datos.sgdc || (v.robot && datos.confirmado !== true)) return { que: 'nada' };
     const edad = this.ahora() - v.en;
-    if (edad > EDAD_MAXIMA_MS) return { que: 'nada' };
-    if (edad < ESPERA_SINCRONIZAR_MS) return { que: 'temprano' };
+    if (edad > (v.robot ? EDAD_MAXIMA_ROBOT_MS : EDAD_MAXIMA_MS)) return { que: 'nada' };
+    if (!v.robot && edad < ESPERA_SINCRONIZAR_MS) return { que: 'temprano' };
     const clave = `s${v.fecha}`;
     if (this.hechos.has(clave)) return { que: 'nada' };
     this.hechos.add(clave);
@@ -170,6 +182,7 @@ export class Sincronizador {
       const [pedido, cfg] = await Promise.all([tx.get(ref), tx.get(this.db.doc('config/sincronizarSgdc'))]);
       const d = pedido.data();
       if (!d || d.estado !== 'ok' || ms(d.fecha) !== v.fecha || d.sgdc) return 'nada';
+      if (v.robot && d.confirmado !== true) return 'nada';
       if (cfg.data()?.activo !== true) {
         tx.update(ref, { sgdc: { estado: 'omitido', respuesta: 'apagado', en: marca } });
         return 'apagado';
@@ -209,6 +222,7 @@ export class Sincronizador {
     const ids = lectura?.refs?.[v.pistola];
     const dec = decidir(lectura?.pistolas?.[v.pistola], v.ppu, v.fuente);
     if (dec.omitir) return cerrar('omitido', dec.omitir);
+    if (v.robot && dec.accion === 'reservar') return cerrar('omitido', 'ya no está reservada (el inicio automático no reserva)');
     if (!ids) return cerrar('omitido', 'pistola no encontrada en la página');
     // La misma patente no puede quedar reservada en dos pistolas: si el SGDC la tiene en otra, no se toca nada.
     const otra = lectura?.buses?.[v.ppu]?.pistola;
@@ -265,7 +279,7 @@ export class Sincronizador {
   /// vuelve a revisar en el paso siguiente y se actualiza `dobleCheck`; con Dhemax ya confirmado el resultado es definitivo.
   async revisar(ref, datos, paso = 0) {
     const v = this.#validar(datos);
-    if (!v) return { que: 'nada' };
+    if (!v || (v.robot && paso === 0)) return { que: 'nada' }; // recién sincronizada: SGDC aún puede no mostrarla
     const edad = this.ahora() - v.en;
     if (edad > EDAD_MAXIMA_DOBLE_CHECK_MS) return { que: 'nada' };
     if (edad < (ESPERAS_DOBLE_CHECK_MS[paso] ?? ESPERA_DOBLE_CHECK_MS)) return { que: 'temprano' };
@@ -276,6 +290,7 @@ export class Sincronizador {
     const d = await this.db.runTransaction(async (tx) => (await tx.get(ref)).data());
     if (!d || d.estado !== 'ok' || ms(d.fecha) !== v.fecha) return { que: 'nada' };
     if (d.dobleCheck && d.dobleCheck.dhemax != null) return { que: 'nada' }; // ya definitivo
+    if (v.robot && d.confirmado !== true) return { que: 'nada' };
     const dhemax = d.confirmado === true ? true : d.confirmado === false ? false : null;
     const marca = await this.#marca();
 

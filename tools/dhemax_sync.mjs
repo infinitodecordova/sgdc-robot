@@ -33,6 +33,10 @@
 // (robot/pedidoDhemax) y manda la orden con el cliente aparte dhemax_comandos.mjs (lista cerrada de 2 rutas).
 // Interruptor config/dhemaxComandos.activo. Ver el encabezado de dhemax_comandos.mjs.
 //
+// Inicio automático (25-12, inicio_auto.mjs), en el loop en vivo. config/inicioAuto (sin documento = apagado): 'simular'
+// anota qué carga habría iniciado; 'activo' deja, solo para las pistolas y el turno indicados, un pedido de iniciar en
+// robot/pedidoDhemax que atiende la escucha de órdenes de arriba (mismos topes y revisiones que un pedido de la app).
+//
 // Probar en el PC (no escribe nada; si faltan, pide usuario y clave):
 //   node dhemax_sync.mjs --probar                                   una pasada
 //   node dhemax_sync.mjs --probar --loop --cada 60 --minutos 5
@@ -224,13 +228,26 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
   let n = 0;
   // Órdenes de la app: solo en el robot en vivo (loop) y escribiendo; en --probar nunca.
   let cerrarOrdenes = () => {};
+  let escuchando = false; // sin escucha de órdenes, el inicio automático no pide nada
   if (escribe && vueltas == null) {
     try {
       cerrarOrdenes = await escucharComandos(db, s, {
         vivoDe: (p) => (vivo[p] && vivoLeido ? { estado: vivo[p].estado, leido: vivoLeido } : null),
       });
+      escuchando = true;
     } catch (e) {
       console.log(`Dhemax: no pude escuchar las órdenes de la app (${String(e.message).slice(0, 80)})`);
+    }
+  }
+
+  // Inicio automático: import dinámico para que una falla suya nunca bote este robot.
+  let inicioAuto = null;
+  if (escribe && vueltas == null) {
+    try {
+      const { SimuladorInicio, dependenciasFirestore } = await import('./inicio_auto.mjs');
+      inicioAuto = new SimuladorInicio({ ...dependenciasFirestore(db), escuchando });
+    } catch (e) {
+      console.log(`Inicio auto: no se pudo cargar (${String(e.code ?? e.name).slice(0, 40)})`);
     }
   }
 
@@ -314,6 +331,7 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
         await control({ ok: false, error: `${error} (en pausa 1 h)`, cargando: 0, cargas: Object.keys(cargas).length, medicion: null });
         console.log('Dhemax: rechazó el login; pausa 1 h para no bloquear la cuenta.');
         cerrarOrdenes();
+        await inicioAuto?.terminar();
         return;
       }
     }
@@ -421,12 +439,21 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
       console.log('Dhemax: lanzó el vigilante SGDC (no estaba corriendo)');
     }
 
+    // Lo que tarde (tope ~15 s) se descuenta de la espera: la pasada no se alarga.
+    const antesInicio = Date.now();
+    // En las últimas 2 pasadas no pide inicios: la orden tiene que alcanzar a atenderse y confirmarse en esta corrida.
+    // `cargas` y `enchufadas` de esta misma pasada: para no iniciar si en esta conexión ya hubo una carga.
+    const enviar = Date.now() + 2 * cada * 1000 < finMs;
+    if (vivoFresco) await inicioAuto?.pasada(vivo, vivoLeido, { enviar, cargas, enchufadas });
+    const gastoInicio = Date.now() - antesInicio;
+
     n++;
     if (vueltas != null && n >= vueltas) break;
     if (Date.now() + cada * 1000 > finMs) break;
-    await new Promise((r) => setTimeout(r, cada * 1000));
+    await new Promise((r) => setTimeout(r, Math.max(0, cada * 1000 - gastoInicio)));
   }
   cerrarOrdenes();
+  await inicioAuto?.terminar();
   console.log(`Dhemax: ${n} pasadas, ${escrituras} escrituras${escribe ? '' : ' (--probar)'}.`);
 }
 
@@ -446,12 +473,14 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       process.env.DHEMAX_CLAVE = await preguntar('Contraseña de Dhemax (no se ve): ', true);
     }
     let db = null;
+    let admin = null;
     if (!probar) {
-      const admin = (await import('firebase-admin')).default;
+      admin = (await import('firebase-admin')).default;
       const cred = process.env.FIREBASE_SERVICE_ACCOUNT
         ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
         : JSON.parse(readFileSync(llave ?? 'serviceAccount.json', 'utf8'));
-      admin.initializeApp({ credential: admin.credential.cert(cred) });
+      // databaseURL: inicio_auto lee el patio de RTDB (la conexión se abre recién al leer).
+      admin.initializeApp({ credential: admin.credential.cert(cred), databaseURL: 'https://semaforo-ch-stu-default-rtdb.firebaseio.com' });
       db = admin.firestore();
     }
     try {
@@ -463,7 +492,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       });
     } catch (e) {
       console.error('Falló Dhemax:', e.message);
+      await admin?.app().delete().catch(() => {}); // cierra RTDB (si no, Node no sale)
       process.exit(1);
     }
+    await admin?.app().delete().catch(() => {}); // sin esto la conexión de RTDB deja el proceso colgado
   })();
 }
