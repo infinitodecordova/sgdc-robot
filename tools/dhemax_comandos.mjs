@@ -192,6 +192,9 @@ export async function atenderPedido(bd, ref, datos, c) {
     // Detener con el vivo fresco y la pistola ya sin cargar: el cargador cumplió una orden anterior (no es un rechazo).
     if (motivo === 'la pistola no está cargando' && accion === 'detener' && vivo?.leido != null) {
       tx.update(ref, { estado: 'ok', respuesta: 'ya detenida (Dhemax no la ve cargando)', confirmado: true, en: c.marca() });
+      // El inicio automático respeta la detención. Mapa aparte: no gasta cupo ni cuenta para el límite de 10 s.
+      const previos = topesDoc.data() ?? {};
+      tx.set(refTopes, { ...previos, detenidas: { ...(previos.detenidas ?? {}), [pistola]: ahora } });
       return { que: 'cerrado', estado: 'ok', respuesta: 'ya detenida', accion, pistola };
     }
     if (motivo) return cerrar('rechazado', motivo);

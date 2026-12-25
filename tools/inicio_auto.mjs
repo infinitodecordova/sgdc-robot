@@ -9,6 +9,10 @@
 // siga en Preparing: la confirmación la da solo Dhemax (Charging). Bus enchufado = Preparing (comprobado el 25-12).
 // No se inicia si en esta conexión ya hubo una carga (informe Dhemax desde que se enchufó, o pistola vista en
 // Charging/Suspended/Finishing sin pasar por Available), ni en activo sin hora de enchufe o sin escuchar las órdenes.
+// En activo además: `en` del config tiene que ser posterior al inicio del turno en curso (un turno cerrado y vuelto a
+// iniciar obliga a activar de nuevo); una pistola ya enchufada al partir la corrida, sin dato reciente de la anterior
+// (privado/inicioAutoPistolas), espera a verse Available; y una detención anotada en privado/dhemaxTopes vale aunque otro
+// pedido la haya pisado. Un 'detener' sin atender nunca se pisa.
 // Máximo 5 intentos por bus, pistola y turno (aunque se rehaga la reserva), ≥ 60 s entre ellos. Un bus que ya partió en el
 // turno no se vuelve a iniciar (salvo CORTE o FALLA_CARGADOR), ni se pisa una orden manual reciente. Si un caso deja de
 // insistir sin partir (agotado, carga en la conexión, órdenes apagadas) deja un aviso en `errores`. Si nadie atiende una
@@ -54,6 +58,10 @@ const MANUAL_RECIENTE_MS = 3 * 60000; // iniciar de una persona en la misma pist
 const KWH_MINIMO = 0.5; // un registro del informe con menos es un inicio fallido, no una carga
 const YA_CARGO = 'ya hubo una carga en esta conexión';
 const DETENIDA = 'detenida por una persona';
+const ACTIVACION_VIEJA = 'activación anterior a este inicio de turno';
+const SIN_HISTORIAL = 'enchufada desde antes de esta corrida: se espera verla libre';
+// Lo guardado de las pistolas (privado/inicioAutoPistolas) sirve a la corrida siguiente solo si es así de reciente.
+const GUARDADO_VIGENTE_MS = 10 * 60000;
 const TOPE = 'tope de órdenes: espera 5 min';
 const CUPO = 'cupo de órdenes por hora reservado para personas';
 const PATENTE = /^[A-Z0-9]{5,7}$/;
@@ -92,6 +100,9 @@ function motivoPatio({ pistola, patio, patioEn, vivo, vivoLeido, previo, ahora, 
   return null;
 }
 
+/// Encendido antes de que se iniciara el turno en curso (o sin hora). Ambas horas son del servidor: sin tolerancia.
+const activacionVieja = (cfg, desdeMs) => desdeMs == null || !(aMs(cfg?.en) >= desdeMs);
+
 /// ¿Ya cargó con este enchufe? [cargas] = informe Dhemax ({ tr: { p, ini } }); [desde] = cuándo se enchufó (ms).
 const huboCarga = (cargas, pistola, desde) =>
   desde != null && Object.values(cargas ?? {})
@@ -119,13 +130,21 @@ const cuenta = (mapa, k) => mapa.set(k, (mapa.get(k) ?? 0) + 1);
 const listar = (mapa) => [...mapa].map(([k, n]) => `${k} ${n}`).join(', ') || 'ninguno';
 
 /// Memoria de la corrida. Dependencias: leerModo (config/inicioAuto), leerCasos, guardarCasos, leerPatio
-/// ({ pistolas, actualizado }), leerBus(ppu), leerTurno ({ turno, cierreMs }), pedirInicio, avisar, ahora, log.
+/// ({ pistolas, actualizado }), leerBus(ppu), leerTurno ({ turno, cierreMs, desdeMs }), pedirInicio, avisar, ahora, log,
+/// leerConexiones / guardarConexiones ({ visto, libres: [pistola], enchufadas: { pistola: { desde, usada } } }).
 export class SimuladorInicio {
   constructor({
     leerModo, leerCasos, guardarCasos, leerPatio, leerBus, leerTurno, pedirInicio, avisar, escuchando = true,
+    leerConexiones, guardarConexiones,
     ahora = Date.now, log = console.log, topeMs = TOPE_PASADA_MS,
   }) {
     Object.assign(this, { leerModo, leerCasos, guardarCasos, leerPatio, leerBus, leerTurno, pedirInicio, avisar, escuchando, ahora, log, topeMs });
+    Object.assign(this, { leerConexiones, guardarConexiones });
+    // pistola → { libre: ms } | { desde, conocida }: conocida = se la vio libre antes de enchufarse (o está guardado).
+    this.conex = new Map();
+    this.visto = null; // hora del último dato en vivo mirado
+    this.restaurado = false; // lo guardado se lee 1 vez por corrida, solo en modo activo
+    this.firmaConex = null;
     this.modo = 'apagado';
     this.cfg = {};
     this.modoLeido = null;
@@ -174,6 +193,7 @@ export class SimuladorInicio {
   async #terminar() {
     if (!this.encendido) return;
     if (this.sucio || this.pendiente) await this.#guardar(true);
+    await this.#guardarConex(true); // deja `visto` al día para la corrida siguiente
     const r = this.resumen;
     this.log(`Inicio auto (${this.encendido}): reservadas y conectadas ${r.vistas.size} · ` +
       `${this.encendido === 'activo' ? 'pidió iniciar' : 'habría iniciado'} ${r.decididas} · ` +
@@ -184,7 +204,7 @@ export class SimuladorInicio {
   async #pasada(paso) {
     const { vivo, vivoLeido } = paso;
     const ahora = this.ahora();
-    this.#recordarUsadas(vivo, vivoLeido, ahora); // en cualquier modo: no lee nada
+    this.#observar(vivo, vivoLeido, ahora); // en cualquier modo: no lee nada
     await this.#verModo(ahora);
     if (this.modo === 'apagado') {
       this.vistas.clear();
@@ -192,20 +212,69 @@ export class SimuladorInicio {
     }
     if (vivoLeido == null || ahora - vivoLeido > VIVO_FRESCO_MS) return;
     this.casos ??= await this.leerCasos(); // si falla, no se decide sin historial
+    if (this.modo === 'activo' && !this.restaurado) await this.#restaurar(ahora);
     for (const v of Object.values(vivo)) cuenta(this.resumen.todas, recorteSeguro(v?.estado ?? 'sin estado', 20));
     this.#seguirAbiertos(vivo, ahora);
     if (Object.keys(vivo).some((n) => this.#mira(n) && enPreparing(vivo[n]))) await this.#decidir(paso);
     else this.vistas.clear();
     await this.#guardar();
+    await this.#guardarConex();
   }
 
-  #recordarUsadas(vivo, vivoLeido, ahora) {
+  /// Sigue cada pistola: cuáles se vieron cargando o terminando y desde cuándo está la conexión de las enchufadas.
+  /// Un cargador sin conexión no cambia nada.
+  #observar(vivo, vivoLeido, ahora) {
     if (vivoLeido == null || ahora - vivoLeido > VIVO_FRESCO_MS) return;
+    this.visto = vivoLeido;
     for (const [pistola, v] of Object.entries(vivo)) {
       if (v?.conectado !== true) continue;
       const estado = v.estado ?? '';
-      if (/^available$/i.test(estado)) this.usadas.delete(pistola);
-      else if (CHARGING.test(estado) || SUSPENDIDA.test(estado) || /^finishing$/i.test(estado)) this.usadas.add(pistola);
+      const previo = this.conex.get(pistola);
+      if (/^available$/i.test(estado)) {
+        this.usadas.delete(pistola);
+        this.conex.set(pistola, { libre: vivoLeido });
+        continue;
+      }
+      if (CHARGING.test(estado) || SUSPENDIDA.test(estado) || /^finishing$/i.test(estado)) this.usadas.add(pistola);
+      if (!previo) this.conex.set(pistola, { desde: null, conocida: false });
+      else if (previo.libre != null) this.conex.set(pistola, { desde: previo.libre, conocida: true });
+    }
+  }
+
+  /// Lo que dejó la corrida anterior, para las pistolas que esta todavía no ha visto libres. Si falla, no se decide.
+  async #restaurar(ahora) {
+    const g = await this.leerConexiones();
+    this.restaurado = true;
+    if (!g?.visto || ahora - g.visto > GUARDADO_VIGENTE_MS) return;
+    const sinDato = (p) => !this.conex.has(p) || this.conex.get(p).conocida === false;
+    for (const p of g.libres ?? []) {
+      if (sinDato(p)) this.conex.set(p, this.conex.has(p) ? { desde: g.visto, conocida: true } : { libre: g.visto });
+    }
+    for (const [p, e] of Object.entries(g.enchufadas ?? {})) {
+      if (!sinDato(p)) continue;
+      this.conex.set(p, { desde: e.desde ?? null, conocida: e.desde != null });
+      if (e.usada) this.usadas.add(p);
+    }
+  }
+
+  /// Se guarda solo en modo activo y cuando cambia (o al terminar la corrida).
+  async #guardarConex(forzar = false) {
+    if (this.modo !== 'activo' || !this.restaurado || this.visto == null) return;
+    const libres = [];
+    const enchufadas = {};
+    for (const p of [...this.conex.keys()].sort()) {
+      const x = this.conex.get(p);
+      const usada = this.usadas.has(p);
+      if (x.libre != null) libres.push(p);
+      else if (x.conocida || usada) enchufadas[p] = { desde: x.conocida ? x.desde : null, usada };
+    }
+    const firma = JSON.stringify([libres, enchufadas]);
+    if (!forzar && firma === this.firmaConex) return;
+    try {
+      await this.guardarConexiones({ visto: this.visto, libres, enchufadas });
+      this.firmaConex = firma;
+    } catch (e) {
+      this.log(`Inicio auto: no se pudo guardar las pistolas (${codigo(e)})`);
     }
   }
 
@@ -317,13 +386,17 @@ export class SimuladorInicio {
     }
     if (!turno?.turno) return 'sin turno iniciado';
     if (activo && this.cfg.turno !== turno.turno) return 'activación de otro turno';
+    if (activo && activacionVieja(this.cfg, turno.desdeMs)) return ACTIVACION_VIEJA;
     if (!abierto && patio[pistola].estado !== 'reservado') return `patio: ${patio[pistola].estado}`; // caso nuevo: solo reservado
     const desde = paso.enchufadas?.[pistola]?.desde ?? null;
-    if (this.usadas.has(pistola) || huboCarga(paso.cargas, pistola, desde)) {
+    const conex = this.conex.get(pistola);
+    const piso = Math.min(desde ?? Infinity, conex?.desde ?? Infinity); // desde cuándo buscar cargas de esta conexión
+    if (this.usadas.has(pistola) || huboCarga(paso.cargas, pistola, Number.isFinite(piso) ? piso : null)) {
       if (abierto && activo) await this.#dejar(abierto, YA_CARGO, ahora);
       return YA_CARGO;
     }
     if (activo && desde == null) return 'sin hora de enchufe';
+    if (activo && !conex?.conocida) return SIN_HISTORIAL;
     // Intentos de casos reales anteriores de este bus en esta pistola y turno que no partieron.
     const previos = !activo ? 0 : deEsta
       .filter((c) => c.fin && c !== abierto && c.turno === turno.turno && c.resultado !== 'partió')
@@ -432,7 +505,7 @@ export class SimuladorInicio {
       this.escuchando = false; // la escucha de órdenes murió: no se gastan más intentos en esta corrida
       this.sinAtender = r.no;
     }
-    if (r.no === TURNO_CAMBIO) this.turno = null;
+    if (r.no === TURNO_CAMBIO || r.no === ACTIVACION_VIEJA) this.turno = null;
     const pausa = r.no === ORDENES_APAGADAS ? PAUSA_APAGADO_MS : r.no === TOPE || r.no === CUPO ? PAUSA_TOPE_MS : 0;
     if (pausa) [this.pausaPedidos, this.motivoPausa] = [ahora + pausa, r.no];
     return r.general !== false;
@@ -514,6 +587,7 @@ export function pedirInicioFirestore(db, { marca = null, ahora = Date.now } = {}
       if (modoDe(cfg) !== 'activo' || !pistolasDe(cfg).has(pistola)) return { no: 'inicio automático apagado para la pistola' };
       if (cfg.turno !== turno) return { no: 'activación de otro turno' };
       if (!app.manual || `${app.dia}_${app.turno}` !== turno) return { no: TURNO_CAMBIO };
+      if (activacionVieja(cfg, app.desdeMs)) return { no: ACTIVACION_VIEJA };
       if (ordenes?.activo !== true) return { no: ORDENES_APAGADAS };
 
       const t = ahora();
@@ -525,6 +599,7 @@ export function pedirInicioFirestore(db, { marca = null, ahora = Date.now } = {}
         return { no: 'orden manual reciente', general: false };
       }
       if (['pendiente', 'enviando'].includes(pedido?.estado) && t - pedidoEn < PEDIDO_EN_CURSO_MS) return { no: 'hay una orden en curso' };
+      if (['pendiente', 'enviando'].includes(pedido?.estado) && pedido.accion === 'detener') return { no: 'hay un detener sin atender' };
       // Rechazo por tope de una orden nuestra, antes de que otro pedido la pise.
       const rechazada = pedido?.por === 'robot' && pedido.estado === 'rechazado' && pedido.respuesta === 'tope' && casos.some((c) => {
         if (c.modo !== 'activo' || c.fin || c.pistola !== pedido.pistola || c.devuelto === pedidoEn) return false;
@@ -542,11 +617,13 @@ export function pedirInicioFirestore(db, { marca = null, ahora = Date.now } = {}
         if (t - confirmadas.get(pedidoEn) < SGDC_ESPERA_MS) return { no: 'esperando la sincronización de otra orden' };
       }
       if ((topes?.recientes ?? []).filter((x) => t - x < 3600000).length >= CUPO_ROBOT_HORA) return { no: CUPO };
+      // Una detención de esta pistola vale aunque otro pedido ya la haya pisado: dhemax_comandos la anota en los topes.
+      const desde = anterior ? anterior.decidido - 60000 : t - DETENIDA_MS;
+      const detenida = Math.max(
+        pedido?.pistola === pistola && pedido.accion === 'detener' ? pedidoEn : 0,
+        topes?.detener?.porPistola?.[pistola] ?? 0, topes?.detenidas?.[pistola] ?? 0);
+      if (detenida >= desde) return { no: 'una persona la detuvo hace poco', cerrar: DETENIDA, general: false };
       if (pedido?.pistola === pistola) {
-        const desde = anterior ? anterior.decidido - 60000 : t - DETENIDA_MS;
-        if (pedido.accion === 'detener' && pedidoEn >= desde) {
-          return { no: 'una persona la detuvo hace poco', cerrar: DETENIDA, general: false };
-        }
         if (anterior && pedido.por === 'robot' && pedido.ppu === ppu && pedido.estado === 'rechazado' &&
           pedido.respuesta === 'apagado' && pedidoEn >= desde) {
           return { no: 'orden rechazada', cerrar: `orden rechazada (${pedido.respuesta})`, general: false };
@@ -615,12 +692,14 @@ export function dependenciasFirestore(db) {
       }
     },
     leerBus: async (ppu) => (await db.doc(`semaforoch/${ppu}`).get()).data() ?? null,
+    leerConexiones: async () => (await db.doc('privado/inicioAutoPistolas').get()).data() ?? null,
+    guardarConexiones: async (c) => { await db.doc('privado/inicioAutoPistolas').set(c); },
     // Turno iniciado a mano y el último cierre o limpieza (lo anotado antes no cuenta).
     leerTurno: async () => {
       const m = await turnoManual(db);
       const turno = m.manual && m.turno ? `${m.dia}_${m.turno}` : null;
       const cierre = turno ? await ultimoCierre(db) : null;
-      return { turno, cierreMs: cierre?.getTime() ?? null };
+      return { turno, cierreMs: cierre?.getTime() ?? null, desdeMs: m.desdeMs ?? null };
     },
   };
 }
