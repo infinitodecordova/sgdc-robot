@@ -11,8 +11,12 @@
 // Antes de mandar mira el estado en vivo de la pistola (detener exige cargando; iniciar exige que no cargue y que
 // haya un bus enchufado) y después confirma con las 1–2 pasadas siguientes (`confirmado`). Topes (guardados en
 // privado/dhemaxTopes): iniciar 1 por pistola cada 30 s y 20 por hora; detener (reenviable hasta que Dhemax confirme, 02-12)
-// 1 por pistola cada 10 s y 60 por hora, y si el vivo (< 90 s) ya no la ve cargando queda ok 'ya detenida'. Cada orden queda en
+// 1 por pistola cada 10 s y 60 por hora, y si el vivo (< 90 s) ya no la ve cargando queda ok 'ya detenida' (salvo que el
+// inicio automático le haya mandado una orden hace < 3 min: se manda el stop igual y se vigila que no parta).
+// Todo detener anota privado/dhemaxTopes.detenidas[pistola], aunque se rechace o venza. Cada orden queda en
 // privado/dhemaxOrdenes (la confirmación por pistola también, aunque otro pedido pise el documento).
+// El inicio automático (inicio_auto.mjs) no usa ese documento: manda con iniciarDelRobot y tiene su propio tope
+// (privado/dhemaxTopes.robot), aparte del de las personas.
 // Pedidos de más de 2 min no se atienden. Iniciar exige `ppu` (patente) y `ppuFuente` ('sgdc' | 'semaforo', o 'sin' sin ppu: 03-12): sin patente
 // conocida no se inicia (rechazado: 'falta la patente'). Campos propios que agrega el robot del patio (marquesinas_sync):
 // `sgdc` (sincronización en Marquesinas) y `dobleCheck`; el robot Dhemax nunca los toca (solo update de sus campos).
@@ -118,21 +122,29 @@ export class ComandosDhemax {
     }
     // Solo se guarda el "mensaje" (corto); el resto de la respuesta nunca se muestra ni se guarda.
     const mensaje = typeof j?.mensaje === 'string' ? j.mensaje : '';
-    if (mensaje !== 'correcto') throw new ErrorDhemax(`Dhemax: ${recorteSeguro(mensaje || 'respuesta inesperada', 60)}`);
+    if (mensaje !== 'correcto') {
+      throw Object.assign(new ErrorDhemax(`Dhemax: ${recorteSeguro(mensaje || 'respuesta inesperada', 60)}`), { rechazo: true });
+    }
     return mensaje;
   }
 
-  /// Manda la orden ('iniciar' | 'detener') a una pistola. Devuelve 'correcto' o lanza error.
-  async ejecutar(accion, pistola) {
+  /// Manda la orden ('iniciar' | 'detener') a una pistola. Devuelve 'correcto' o lanza error. [reintentar] false (robot):
+  /// ante 401/403 no vuelve a mandar (entre medio pudieron detener o apagar); solo suelta el token.
+  async ejecutar(accion, pistola, { reintentar = true } = {}) {
     if (!ACCIONES.includes(accion)) throw new Error('Acción no válida');
     const [ruta, cuerpo] = accion === 'iniciar'
       ? ['remoteStartFull', cuerpoIniciar(pistola)]
       : ['remoteStopNuevo', cuerpoDetener(pistola)];
     if (!this.sesion.token) await this.sesion.entrar();
+    const token = this.sesion.token; // con el que se manda
     try {
       return await this.#enviar(ruta, cuerpo);
     } catch (e) {
       if (!(e instanceof ErrorDhemax) || !e.sesion) throw e;
+      if (!reintentar) {
+        if (this.sesion.token === token) this.sesion.token = null; // otro pudo renovarlo entre medio
+        throw e;
+      }
       await this.sesion.entrar();
       return this.#enviar(ruta, cuerpo);
     }
@@ -143,7 +155,9 @@ const ms = (v) => (v?.toMillis ? v.toMillis() : v instanceof Date ? v.getTime() 
 
 export const VIVO_MAX_MS = 90000; // el estado en vivo del cargador debe ser de hace menos de esto
 export const PASO_CONFIRMAR_MS = 65000; // una pasada del robot (60 s) y un poco más
-export const MAX_REGISTRO = 200;
+export const MAX_REGISTRO = 200; // órdenes de personas que se guardan
+export const MAX_REGISTRO_ROBOT = 100; // del inicio automático, aparte: no desplazan a las de personas
+export const ROBOT_EN_VUELO_MS = 3 * 60000; // una orden del robot puede hacer partir la carga hasta esto después
 const TEXTO_RED = 'Puede haberse enviado: revisa el patio antes de repetir';
 
 /// Texto corto y seguro para el estado 'error'. Red o tiempo agotado: la orden pudo haber llegado.
@@ -151,6 +165,17 @@ const textoError = (e) =>
   esErrorDeRed(e) || e?.name === 'TimeoutError' ? TEXTO_RED : recorteSeguro(e?.message ?? 'error', 80);
 
 const cargando = (estado) => /charg/i.test(estado ?? '');
+const conCarga = (estado) => /charg|suspended/i.test(estado ?? ''); // SuspendedEV puede ser carga real
+
+/// Lo único que va al log público sobre una orden que falló: nunca el mensaje de Dhemax.
+const textoLog = (e) => {
+  if (e?.name === 'TimeoutError') return 'sin respuesta en 30 s';
+  if (e?.status) return `HTTP ${e.status}`;
+  if (e?.sesion) return 'login rechazado';
+  return esErrorDeRed(e) ? 'sin respuesta (red)' : 'rechazada por Dhemax';
+};
+/// Fallas por las que el robot deja de mandar un rato (la espera sin respuesta no).
+const pidePausa = (e) => e?.sesion === true || e?.status === 429 || e?.status >= 500;
 
 /// Revisa el estado en vivo de la pistola antes de mandar la orden. Devuelve el motivo del rechazo o null.
 /// [vivo] = { estado, leido (ms: cuándo lo leyó el robot) } o null.
@@ -160,6 +185,46 @@ export function motivoSegunVivo(accion, vivo, ahora) {
   if (cargando(vivo.estado)) return 'la pistola ya está cargando';
   if (/^(available|unavailable|faulted)$/i.test(vivo.estado ?? '')) return 'la pistola no tiene un bus conectado';
   return null;
+}
+
+function agregarAlRegistro(reg, orden) {
+  const todas = [...(reg.data()?.ordenes ?? []), orden];
+  const robot = todas.filter((o) => o.por === 'robot').length;
+  const sobran = { robot: robot - MAX_REGISTRO_ROBOT, persona: todas.length - robot - MAX_REGISTRO };
+  return { ordenes: todas.filter((o) => sobran[o.por === 'robot' ? 'robot' : 'persona']-- <= 0) };
+}
+
+/// Orden de iniciar del inicio automático: va directo, sin robot/pedidoDhemax (ese es de las personas). El intento y el
+/// tope del robot ya los guardó inicio_auto en su transacción; aquí se mira el vivo, se manda y queda en el registro.
+/// [c] = { ahora(), log(texto), vivoDe(pistola) }. Devuelve { estado: 'ok' | 'error' | 'rechazado', respuesta }.
+export async function iniciarDelRobot(bd, comandos, pistola, c) {
+  let estado = 'ok';
+  let pausa = false;
+  let respuesta = motivoSegunVivo('iniciar', c.vivoDe(pistola), c.ahora());
+  let paraLog = respuesta;
+  const enviar = !respuesta;
+  if (!enviar) estado = 'rechazado';
+  else {
+    try {
+      respuesta = await comandos.ejecutar('iniciar', pistola, { reintentar: false });
+    } catch (e) {
+      estado = 'error';
+      respuesta = textoError(e);
+      paraLog = textoLog(e);
+      pausa = pidePausa(e);
+    }
+  }
+  c.log(`Dhemax orden (inicio auto): iniciar ${pistola} → ${estado === 'ok' ? 'correcto' : `${estado} (${paraLog})`}`);
+  if (enviar) {
+    const refRegistro = bd.doc('privado/dhemaxOrdenes');
+    const en = c.ahora();
+    await bd.runTransaction(async (tx) => {
+      tx.set(refRegistro, agregarAlRegistro(await tx.get(refRegistro), {
+        accion: 'iniciar', pistola, estado, respuesta, por: 'robot', en,
+      }));
+    });
+  }
+  return pausa ? { estado, respuesta, pausa } : { estado, respuesta };
 }
 
 /// Atiende un pedido pendiente. [c] = { comandos, ahora(), marca(), log(texto), vivoDe(pistola), esperar(ms) }.
@@ -183,22 +248,28 @@ export async function atenderPedido(bd, ref, datos, c) {
       tx.update(ref, { estado, respuesta, en: c.marca() });
       return { que: 'cerrado', estado, respuesta, accion, pistola };
     };
+    // Todo detener deja anotada la pistola (aunque se rechace o venza): el inicio automático no insiste.
+    const topes = { ...(topesDoc.data() ?? {}) };
+    if (accion === 'detener' && pistola !== '?') {
+      topes.detenidas = { ...(topes.detenidas ?? {}), [pistola]: fecha };
+      tx.set(refTopes, topes);
+    }
     if (ahora - fecha > EDAD_MAXIMA_PEDIDO_MS) return cerrar('vencido', 'pedido vencido');
     if (accion === '?' || pistola === '?') return cerrar('rechazado', 'datos no válidos');
     if (accion === 'iniciar' && !patenteValida(d)) return cerrar('rechazado', 'falta la patente');
     if (cfg.data()?.activo !== true) return cerrar('rechazado', 'apagado');
     const vivo = c.vivoDe(pistola);
     const motivo = motivoSegunVivo(accion, vivo, ahora);
+    // Con una orden del robot reciente la carga puede estar por partir: el detener se manda igual, diga lo que diga el vivo.
+    const robotEn = topes.robot?.porPistola?.[pistola];
+    const vigilarHasta = accion === 'detener' && robotEn != null && ahora - robotEn < ROBOT_EN_VUELO_MS
+      ? robotEn + ROBOT_EN_VUELO_MS : null;
     // Detener con el vivo fresco y la pistola ya sin cargar: el cargador cumplió una orden anterior (no es un rechazo).
-    if (motivo === 'la pistola no está cargando' && accion === 'detener' && vivo?.leido != null) {
+    if (vigilarHasta == null && motivo === 'la pistola no está cargando' && accion === 'detener' && vivo?.leido != null) {
       tx.update(ref, { estado: 'ok', respuesta: 'ya detenida (Dhemax no la ve cargando)', confirmado: true, en: c.marca() });
-      // El inicio automático respeta la detención. Mapa aparte: no gasta cupo ni cuenta para el límite de 10 s.
-      const previos = topesDoc.data() ?? {};
-      tx.set(refTopes, { ...previos, detenidas: { ...(previos.detenidas ?? {}), [pistola]: ahora } });
       return { que: 'cerrado', estado: 'ok', respuesta: 'ya detenida', accion, pistola };
     }
-    if (motivo) return cerrar('rechazado', motivo);
-    const topes = topesDoc.data() ?? {};
+    if (vigilarHasta == null && motivo) return cerrar('rechazado', motivo);
     if (accion === 'detener') {
       // Topes propios de detener (guardados aparte: no gastan los de iniciar).
       const t = topes.detener ?? {};
@@ -217,7 +288,7 @@ export async function atenderPedido(bd, ref, datos, c) {
       tx.set(refTopes, { ...topes, porPistola: { ...(topes.porPistola ?? {}), [pistola]: ahora }, recientes: [...recientes, ahora] });
     }
     tx.update(ref, { estado: 'enviando' });
-    return { que: 'enviar', accion, pistola, por: typeof d.por === 'string' ? d.por.slice(0, 40) : null };
+    return { que: 'enviar', accion, pistola, vigilarHasta, por: typeof d.por === 'string' ? d.por.slice(0, 40) : null };
   });
 
   if (decision.que === 'nada') return undefined;
@@ -228,13 +299,15 @@ export async function atenderPedido(bd, ref, datos, c) {
 
   let estado = 'ok';
   let respuesta = 'correcto';
+  let paraLog = 'correcto';
   try {
     respuesta = await c.comandos.ejecutar(decision.accion, decision.pistola);
   } catch (e) {
     estado = 'error';
     respuesta = textoError(e);
+    paraLog = textoLog(e);
   }
-  c.log(`Dhemax orden: ${decision.accion} ${decision.pistola} → ${estado === 'ok' ? respuesta : `error (${respuesta})`}`);
+  c.log(`Dhemax orden: ${decision.accion} ${decision.pistola} → ${estado === 'ok' ? paraLog : `error (${paraLog})`}`);
   // Solo se anota si el documento sigue siendo este mismo pedido (la app pudo mandar otro mientras tanto).
   const refRegistro = bd.doc('privado/dhemaxOrdenes');
   const enRegistro = c.ahora();
@@ -242,14 +315,13 @@ export async function atenderPedido(bd, ref, datos, c) {
     const [pedido, reg] = await Promise.all([tx.get(ref), tx.get(refRegistro)]);
     const d = pedido.data();
     if (d && d.estado === 'enviando' && ms(d.fecha) === fecha) tx.update(ref, { estado, respuesta, en: c.marca() });
-    const ordenes = [...(reg.data()?.ordenes ?? []), {
+    tx.set(refRegistro, agregarAlRegistro(reg, {
       accion: decision.accion, pistola: decision.pistola, estado, respuesta, por: decision.por, en: enRegistro,
-    }].slice(-MAX_REGISTRO);
-    tx.set(refRegistro, { ordenes });
+    }));
   });
-  if (estado !== 'ok') return undefined;
+  if (estado !== 'ok' && decision.vigilarHasta == null) return undefined;
   return {
-    confirmacion: confirmarOrden(bd, ref, fecha, decision.accion, decision.pistola, c, enRegistro)
+    confirmacion: confirmarOrden(bd, ref, fecha, decision.accion, decision.pistola, c, enRegistro, decision.vigilarHasta)
       .catch((e) => c.log(`Dhemax orden: no pude confirmar (${recorteSeguro(e?.message, 80)})`)),
   };
 }
@@ -258,12 +330,38 @@ export async function atenderPedido(bd, ref, datos, c) {
 /// Deja `confirmado: true|false` en el pedido (si sigue siendo el mismo).
 /// La confirmación es por pistola: aunque llegue otro pedido (otra pistola) y pise el documento, el resultado queda en la
 /// entrada de la orden en privado/dhemaxOrdenes ([enRegistro] = su hora) y en el pedido solo si sigue siendo el mismo.
-export async function confirmarOrden(bd, ref, fecha, accion, pistola, c, enRegistro = null) {
+/// Con [vigilarHasta] (detener con una orden del robot reciente) no confirma antes: mira hasta esa hora y, si la carga
+/// aparece, deja un aviso. No reenvía el stop solo: no se distingue de una carga que alguien inició en el cargador.
+export async function confirmarOrden(bd, ref, fecha, accion, pistola, c, enRegistro = null, vigilarHasta = null) {
   let confirmado = false;
-  for (let i = 0; i < 2 && !confirmado; i++) {
-    await c.esperar(PASO_CONFIRMAR_MS);
+  const vivoFresco = () => {
     const v = c.vivoDe(pistola);
-    if (v && v.leido != null && c.ahora() - v.leido <= VIVO_MAX_MS) confirmado = accion === 'detener' ? !cargando(v.estado) : cargando(v.estado);
+    return v && v.leido != null && c.ahora() - v.leido <= VIVO_MAX_MS ? v : null;
+  };
+  if (vigilarHasta == null) {
+    for (let i = 0; i < 2 && !confirmado; i++) {
+      await c.esperar(PASO_CONFIRMAR_MS);
+      const v = vivoFresco();
+      if (v) confirmado = accion === 'detener' ? !cargando(v.estado) : cargando(v.estado);
+    }
+  } else {
+    // Solo lecturas posteriores al envío del stop: una anterior no dice si paró ni si volvió a partir.
+    let parada = false;
+    let carga = false;
+    for (let i = 0; !carga && (i < 2 || (c.ahora() < vigilarHasta && i < 10)); i++) {
+      await c.esperar(PASO_CONFIRMAR_MS);
+      const v = vivoFresco();
+      if (v && v.leido > (enRegistro ?? 0)) [carga, parada] = [conCarga(v.estado), parada || !conCarga(v.estado)];
+    }
+    confirmado = parada && !carga;
+    if (carga) {
+      await bd.runTransaction(async (tx) => {
+        tx.set(bd.doc(`errores/detener_${pistola}_${fecha}`), {
+          origen: 'orden de detener', donde: 'GitHub Actions · sgdc-robot', plataforma: 'GitHub', resuelto: false,
+          mensaje: `${pistola}: se pidió detener y la carga partió: detenla de nuevo`, ultima: c.marca(), ultimoUsuario: 'robot',
+        });
+      });
+    }
   }
   const refRegistro = bd.doc('privado/dhemaxOrdenes');
   await bd.runTransaction(async (tx) => {

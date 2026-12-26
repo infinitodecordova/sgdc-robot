@@ -34,7 +34,7 @@ import { Bitacora } from './bitacora.mjs';
 import { MAX_RECHAZOS_LOGIN, esRechazoLogin, guardarPausa, respetarPausa } from './pausa_login.mjs';
 import { Liberador } from './marquesinas_liberar.mjs';
 import { Marcador, ajustesDePistola } from './marquesinas_marcar.mjs';
-import { Sincronizador } from './marquesinas_sincronizar.mjs';
+import { Resincronizador, Sincronizador } from './marquesinas_sincronizar.mjs';
 import { CORTE_MIN, SeguimientoCorte, aplicarCorteCompartido, leerCorteAbierto } from './patio_cortes.mjs';
 
 import { BASE } from './marquesinas_base.mjs';
@@ -505,6 +505,10 @@ export async function correrMarquesinas({
   const sincronizador = escribe
     ? new Sincronizador({ db, usuario: process.env.MARQ_ROBOT_USUARIO ?? '', clave: process.env.MARQ_ROBOT_CLAVE ?? '' })
     : null;
+  // Cargas partidas por el inicio automático: deja el SGDC cargando (escucha privado/inicioAutoSgdc).
+  const resincronizador = escribe
+    ? new Resincronizador({ db, usuario: process.env.MARQ_ROBOT_USUARIO ?? '', clave: process.env.MARQ_ROBOT_CLAVE ?? '' })
+    : null;
   // Lectura fresca para el marcador (usa el token vigente; sin sesión falla y el pedido queda en error).
   const leerFresco = async () => {
     if (!token) throw new Error('sin sesión de lectura');
@@ -675,6 +679,10 @@ export async function correrMarquesinas({
       }
       // Órdenes de iniciar ya enviadas a Dhemax: sincroniza en SGDC a los 15 s y revisa los dos lados (nunca lanza).
       if (sincronizador) await sincronizador.escuchar(leerFresco);
+      if (resincronizador) {
+        resincronizador.escuchar(leerFresco);
+        await resincronizador.paso();
+      }
     } catch (e) {
       let fatal;
       if (e.login) {
@@ -712,6 +720,7 @@ export async function correrMarquesinas({
   desuscribirApp();
   marcador?.detener();
   sincronizador?.detener();
+  resincronizador?.detener();
   await terminarCorte();
   await guardarCurva('al terminar');
   await bitacora.flush(Date.now(), true);

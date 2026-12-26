@@ -22,10 +22,19 @@
 //    `sgdc` es null si la sincronización fue omitida/no existe (interruptor apagado, SGDC caído): ahí no hay aviso de SGDC.
 //    No manda nada y no depende del interruptor. NO se manda una segunda orden de inicio: solo se verifica.
 //
-// Pedidos del inicio automático (`por: 'robot'`, inicio_auto.mjs; 25-12): sincroniza solo cuando dhemax_comandos escribió
+// Pedidos `por: 'robot'` (inicio automático hasta el 26-12, ya no escribe pedidos; queda por si corre una versión anterior): sincroniza solo cuando dhemax_comandos escribió
 // `confirmado: true` (nunca a los 15 s), hasta 5 min después de la orden; nunca reserva; con `confirmado: false` no hace
 // nada ni avisa (el aviso de agotado lo da inicio_auto); doble check solo confirmado y desde el paso de 4 min.
 // Los pedidos de personas no cambian.
+// Inicio automático (26-12, clase Resincronizador): ya no usa robot/pedidoDhemax. Cuando Dhemax muestra partida una carga
+// que pidió, inicio_auto la publica en privado/inicioAutoSgdc { pistolas: { <pistola>: { ppu, turno, desde, en, activa } } }.
+// Mientras la página no la muestre `cargando` con esa patente (máx. 5 veces o 10 min, cada 60 s): reservada con la misma →
+// sincroniza; libre → reserva esa MISMA patente y sincroniza (regla del usuario; solo para esto el robot reserva). Nunca
+// con otra patente, patente en otra pistola, en revisión/deshabilitada, sin carga en Dhemax, detenida, turno cerrado o
+// config/sincronizarSgdc apagado; nunca libera ni cancela. Topes propios (privado/marqResincronizarTopes). Si no queda
+// cargando, 1 aviso en `errores` (resync_*). Para reservar además: libre en 2 lecturas con 60 s entre ellas y releída
+// justo antes, inicio automático encendido y config/dhemax (≤ 12 min) viéndola cargando.
+//
 // Campos del pedido que escribe este robot: `sgdc` y `dobleCheck` (update de esos campos; el robot Dhemax nunca los toca).
 //
 // Lecturas de Firestore por pedido: ~2 (claim) + 3 (pausas) + 1 (topes) + 1 (doble check) + 1 (cierre) ; escrituras: ~4.
@@ -36,6 +45,7 @@ import { recorteSeguro } from './log_seguro.mjs';
 import { PISTOLAS } from './dhemax_comandos.mjs';
 import { PAUSA_LOGIN_MS } from './marquesinas_liberar.mjs';
 import { ClienteMarcar } from './marquesinas_marcar.mjs';
+import { turnoManual } from './auto_correccion.mjs';
 
 export const ESPERA_SINCRONIZAR_MS = 15000; // desde que la orden salió a Dhemax
 export const EDAD_MAXIMA_MS = 3 * 60000; // después de esto ya no se sincroniza
@@ -47,6 +57,14 @@ export const EDAD_MAXIMA_DOBLE_CHECK_MS = 10 * 60000;
 export const ENVIANDO_VIEJO_MS = 60000; // un `sgdc.estado: 'enviando'` más viejo que esto, a la hora del doble check, nunca terminó
 export const ENTRE_PEDIDOS_PISTOLA_MS = 60000;
 export const MAX_POR_HORA = 20;
+export const RESYNC_MAX_VECES = 5;
+export const RESYNC_VIGENTE_MS = 10 * 60000; // desde que partió
+export const RESYNC_ENTRE_MS = 60000;
+export const RESYNC_POR_HORA = 60;
+const RESYNC_ESPERA_MS = 15000; // recién partida: la página puede estar por mostrarla sola
+const DHEMAX_VIGENTE_MS = 12 * 60000; // config/dhemax: control cada 10 min aunque no cambie nada
+const CON_CARGA = /^(charging|suspendedev(se)?)$/i;
+const RESYNC_OLVIDAR_MS = 15 * 60000; // más vieja (p. ej. al partir la corrida): ni se avisa
 const ROBOT_PAUSA = 'marqSincronizar';
 const PAUSAS = [ROBOT_PAUSA, 'marqMarcar', 'marqLiberar']; // el login de Marquesinas es el mismo: si uno lo rechazó, todos esperan
 const PPU = /^[A-Z0-9]{5,7}$/;
@@ -358,4 +376,204 @@ export function mensajeDoble(pistola, ppu, dhemax, sgdc) {
   if (dhemax === null && sgdc === false) return `${a}: SGDC no la muestra cargando (Dhemax aún sin confirmar)`;
   if (dhemax === false && sgdc === null) return `${a}: Dhemax no la muestra cargando (SGDC sin dato)`;
   return null;
+}
+
+// ------------------------------------------------------------------ resincronizar (inicio automático)
+
+/// Motivo por el que jamás se toca esa pistola para [ppu], o null.
+function impedimento(pistola, ppu, lectura) {
+  const p = lectura?.pistolas?.[pistola];
+  if (!p) return null;
+  if (p.bloqueada) return 'pistola en inspección';
+  if (p.estado === 'deshabilitada') return 'pistola deshabilitada';
+  if (p.ppu && p.ppu !== ppu) return 'la pistola tiene otra patente';
+  const otra = lectura.buses?.[ppu]?.pistola ?? Object.entries(lectura.pistolas)
+    .find(([n, x]) => n !== pistola && x?.ppu === ppu && ['reservado', 'cargando', 'ocupado'].includes(x.estado))?.[0];
+  return otra && otra !== pistola ? 'la patente está en otra pistola' : null;
+}
+
+export class Resincronizador {
+  /// Mismas dependencias que Sincronizador. Sin usuario o clave del robot no hace nada.
+  constructor({ db, usuario, clave, cliente = null, log = console.log, ahora = () => Date.now(), FS = null }) {
+    this.db = db;
+    this.FS = FS;
+    this.log = log;
+    this.ahora = ahora;
+    this.activo = !!usuario && !!clave;
+    this.cliente = this.activo ? cliente ?? new ClienteMarcar({ usuario, clave, ahora }) : null;
+    this.entradas = {};
+    this.hechas = new Set(); // `pistola|en` que ya no hay que mirar
+    this.ultimo = new Map(); // `pistola|en` → última vez que se actuó
+    this.libreDesde = new Map(); // `pistola|en` → primera lectura en que se vio libre
+    this.leer = null;
+    this.desuscribir = null;
+  }
+
+  /// Escucha el documento de cargas partidas (1 lectura + 1 por cambio). [leer] = lectura fresca de la página.
+  escuchar(leer) {
+    this.leer = leer;
+    if (!this.activo || this.desuscribir) return;
+    this.desuscribir = this.db.doc('privado/inicioAutoSgdc').onSnapshot(
+      (snap) => { this.entradas = snap.data()?.pistolas ?? {}; },
+      (e) => this.log(`Marquesinas resincronizar: no pude escuchar (${recorteSeguro(e?.message, 80)})`),
+    );
+  }
+
+  detener() {
+    try {
+      this.desuscribir?.();
+    } catch { /* ya estaba cerrado */ }
+    this.desuscribir = null;
+  }
+
+  /// Una vuelta del loop. Nunca lanza. Sin cargas partidas recientes no lee nada.
+  async paso() {
+    if (!this.activo || !this.leer) return;
+    const ahora = this.ahora();
+    const pendientes = Object.entries(this.entradas).filter(([p, e]) => PISTOLAS.includes(p) && PPU.test(e?.ppu ?? '') &&
+      typeof e.en === 'number' && ahora - e.en >= RESYNC_ESPERA_MS && ahora - e.en < RESYNC_OLVIDAR_MS &&
+      e.activa === true && !this.hechas.has(`${p}|${e.en}`));
+    if (!pendientes.length) return;
+    let lectura;
+    try {
+      lectura = await this.leer();
+    } catch {
+      return; // SGDC caído: se vuelve a mirar en la vuelta siguiente
+    }
+    for (const [pistola, e] of pendientes) {
+      try {
+        await this.#una(pistola, e, lectura);
+      } catch (err) {
+        this.log(`Marquesinas resincronizar: ${pistola} falló (${recorteSeguro(err?.message, 80)})`);
+      }
+    }
+  }
+
+  async #una(pistola, e, lectura) {
+    const clave = `${pistola}|${e.en}`;
+    const p = lectura?.pistolas?.[pistola];
+    if (!p) return;
+    const terminar = (texto) => {
+      this.hechas.add(clave);
+      if (texto) this.log(`Marquesinas resincronizar: ${pistola} → ${texto}`);
+    };
+    if (p.sincronizando) return; // código 7: esperar y volver a mirar
+    if (p.estado === 'cargando' && p.ppu === e.ppu) {
+      await this.#guardarFin(pistola, e);
+      return terminar('SGDC la muestra cargando');
+    }
+    const ahora = this.ahora();
+    const libre = p.estado === 'disponible' && (!p.ppu || p.ppu === e.ppu);
+    if (!libre) this.libreDesde.delete(clave);
+    else if (!this.libreDesde.has(clave)) this.libreDesde.set(clave, ahora);
+    if (ahora - (this.ultimo.get(clave) ?? 0) < RESYNC_ENTRE_MS) return;
+    const no = impedimento(pistola, e.ppu, lectura);
+    const reservada = p.estado === 'reservado' && p.ppu === e.ppu;
+    const vencida = ahora - e.en >= RESYNC_VIGENTE_MS;
+    // Sin nada que mandar ni que avisar todavía: no se lee Firestore.
+    if (!no && !vencida && !reservada && !libre) return;
+    // Quien anuló la reserva puede haber querido hacerlo: se reserva recién si sigue libre 60 s después.
+    if (libre && !no && !vencida && ahora - this.libreDesde.get(clave) < RESYNC_ENTRE_MS) return;
+    if (await this.#pausado()) return;
+
+    const refTopes = this.db.doc('privado/marqResincronizarTopes');
+    const decision = await this.db.runTransaction(async (tx) => {
+      const leer = async (ruta) => (await tx.get(this.db.doc(ruta))).data();
+      const [cfg, topes, pedido, turno, mios] = await Promise.all([
+        leer('config/sincronizarSgdc'), leer('privado/dhemaxTopes'), leer('robot/pedidoDhemax'),
+        turnoManual({ doc: (ruta) => ({ get: () => tx.get(this.db.doc(ruta)) }) }),
+        leer('privado/marqResincronizarTopes'),
+      ]);
+      if (cfg?.activo !== true) return { fin: 'omitido (apagado)' };
+      if (!turno.manual || `${turno.dia}_${turno.turno}` !== e.turno) return { fin: 'omitido (turno cerrado)' };
+      const detenida = Math.max(
+        pedido?.pistola === pistola && pedido.accion === 'detener' ? ms(pedido.fecha) ?? 0 : 0,
+        topes?.detener?.porPistola?.[pistola] ?? 0, topes?.detenidas?.[pistola] ?? 0);
+      if (detenida >= e.desde) return { fin: 'omitido (la detuvieron)' };
+      const st = mios?.porPistola?.[pistola]?.clave === e.en ? mios.porPistola[pistola] : { clave: e.en, veces: 0, ultimo: 0 };
+      if (st.fin) return { fin: null };
+      const guardar = (nuevo, recientes = mios?.recientes ?? []) => tx.set(refTopes, {
+        ...mios, recientes, porPistola: { ...(mios?.porPistola ?? {}), [pistola]: nuevo },
+      });
+      if (ahora - st.ultimo < RESYNC_ENTRE_MS) return {};
+      if (no || vencida || st.veces >= RESYNC_MAX_VECES) {
+        guardar({ ...st, fin: true });
+        return { avisar: no ?? (vencida ? 'pasaron 10 min' : `${RESYNC_MAX_VECES} intentos`) };
+      }
+      if (!reservada && !libre) return {};
+      if (libre) {
+        const [inicio, dhemax] = await Promise.all([leer('config/inicioAuto'), leer('config/dhemax')]);
+        const reciente = dhemax?.ok === true && ahora - (ms(dhemax.ultimaSync) ?? 0) <= DHEMAX_VIGENTE_MS;
+        if (inicio?.modo !== 'activo' || !reciente || !CON_CARGA.test(dhemax.enchufadas?.[pistola]?.estado ?? '')) return {};
+      }
+      const recientes = (mios?.recientes ?? []).filter((t) => ahora - t < 3600000);
+      if (recientes.length >= RESYNC_POR_HORA) return {};
+      guardar({ clave: e.en, veces: st.veces + 1, ultimo: ahora }, [...recientes, ahora]);
+      return { actuar: st.veces + 1 };
+    });
+
+    if ('fin' in decision) return terminar(decision.fin);
+    if (decision.avisar) {
+      await this.#avisar(pistola, e, decision.avisar);
+      return terminar(`sin quedar cargando en SGDC (${decision.avisar}): aviso`);
+    }
+    if (!decision.actuar) return;
+    this.ultimo.set(clave, ahora);
+    const ids = lectura.refs?.[pistola];
+    let hecho = 'sincronizada';
+    try {
+      if (!ids) throw new Error('pistola no encontrada en la página');
+      let seguir = true;
+      if (libre) {
+        // La lectura de la vuelta puede tener varios segundos: se relee justo antes de reservar.
+        const fresca = await this.leer();
+        const q = fresca?.pistolas?.[pistola];
+        seguir = q?.estado === 'disponible' && (!q.ppu || q.ppu === e.ppu) && !q.sincronizando && !impedimento(pistola, e.ppu, fresca);
+        if (seguir) {
+          await this.cliente.reservar(ids, e.ppu);
+          hecho = 'reservada y sincronizada';
+        } else hecho = 'sin reservar (la pistola cambió)';
+      }
+      if (seguir) await this.cliente.sincronizar(ids);
+    } catch (err) {
+      if (err?.rechazo) await this.#pausar();
+      hecho = `error (${err?.rechazo ? 'login rechazado' : textoError(err)})`;
+    }
+    this.log(`Marquesinas resincronizar: ${pistola} → ${hecho} (${decision.actuar}/${RESYNC_MAX_VECES})`);
+  }
+
+  /// Ya se vio cargando en SGDC: ni esta corrida ni la siguiente la vuelven a tocar.
+  async #guardarFin(pistola, e) {
+    const ref = this.db.doc('privado/marqResincronizarTopes');
+    await this.db.runTransaction(async (tx) => {
+      const mios = (await tx.get(ref)).data();
+      const previo = mios?.porPistola?.[pistola];
+      if (previo?.clave === e.en && previo.fin) return;
+      const st = previo?.clave === e.en ? previo : { clave: e.en, veces: 0, ultimo: 0 };
+      tx.set(ref, { ...mios, porPistola: { ...(mios?.porPistola ?? {}), [pistola]: { ...st, fin: true } } });
+    });
+  }
+
+  async #pausado() {
+    try {
+      for (const k of PAUSAS) if (await leerPausa(this.db, k, this.ahora())) return true;
+      return false;
+    } catch {
+      return true; // si no se puede saber, no se manda
+    }
+  }
+
+  async #pausar() {
+    this.FS ??= await import('firebase-admin/firestore');
+    await guardarPausa(this.db, ROBOT_PAUSA, this.FS, this.ahora());
+  }
+
+  async #avisar(pistola, e, motivo) {
+    this.FS ??= await import('firebase-admin/firestore');
+    await this.db.doc(`errores/resync_${pistola}_${e.en}`).set({
+      origen: 'inicio de carga', donde: 'GitHub Actions · sgdc-robot', plataforma: 'GitHub', resuelto: false,
+      mensaje: `${pistola} ${e.ppu}: Dhemax la cargó pero SGDC no la muestra (${motivo}). Reserva y sincroniza a mano`,
+      ultima: this.FS.FieldValue.serverTimestamp(), ultimoUsuario: 'robot',
+    });
+  }
 }

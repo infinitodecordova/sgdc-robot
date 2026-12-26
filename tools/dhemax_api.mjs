@@ -106,7 +106,14 @@ export class SesionDhemax {
 
   async #entrar() {
     this.token = null;
-    const r = await this.#pedir('POST', 'auth/login', { email: this.usuario, password: this.clave }, { conToken: false });
+    let r;
+    try {
+      r = await this.#pedir('POST', 'auth/login', { email: this.usuario, password: this.clave }, { conToken: false });
+    } catch (e) {
+      // 401/403 al entrar = login rechazado (el robot hace la pausa de 1 h).
+      if (!(e instanceof ErrorDhemax) || !e.sesion) throw e;
+      throw new ErrorDhemax('Dhemax rechazó el usuario o la contraseña', { sesion: true, status: e.status });
+    }
     if (!r?.access_token) throw new ErrorDhemax('Dhemax rechazó el usuario o la contraseña', { sesion: true });
     this.token = r.access_token;
   }

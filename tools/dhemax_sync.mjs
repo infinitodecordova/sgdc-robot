@@ -34,8 +34,9 @@
 // Interruptor config/dhemaxComandos.activo. Ver el encabezado de dhemax_comandos.mjs.
 //
 // Inicio automático (25-12, inicio_auto.mjs), en el loop en vivo. config/inicioAuto (sin documento = apagado): 'simular'
-// anota qué carga habría iniciado; 'activo' deja, solo para las pistolas y el turno indicados, un pedido de iniciar en
-// robot/pedidoDhemax que atiende la escucha de órdenes de arriba (mismos topes y revisiones que un pedido de la app).
+// anota qué carga habría iniciado; 'activo' manda, solo para las pistolas y el turno indicados, la orden de iniciar
+// directo (iniciarDelRobot, con tope propio). Mientras insiste o espera que parta (inicioAuto.prisa), entre pasadas lee
+// el vivo cada ~15 s (un GET de las 26 pistolas; no lee Firestore ni el informe).
 //
 // Probar en el PC (no escribe nada; si faltan, pide usuario y clave):
 //   node dhemax_sync.mjs --probar                                   una pasada
@@ -48,7 +49,7 @@ import readline from 'node:readline';
 import { ErrorDhemax, SesionDhemax, diaChile, esErrorDeRed } from './dhemax_api.mjs';
 import { respaldarWorkflow } from './github_respaldo.mjs';
 import { corregirInicialDhemax, siConfiable } from './dhemax_inicial.mjs';
-import { escucharComandos } from './dhemax_comandos.mjs';
+import { ComandosDhemax, escucharComandos, iniciarDelRobot } from './dhemax_comandos.mjs';
 
 const ESCRIBIR_MS = 5 * 60000; // dhemax/hoy: máximo 1 escritura cada 5 min (cargas nuevas)
 const TRANSICION_MS = 60000; // dhemax/hoy por enchufar/desenchufar: máximo 1 por minuto
@@ -94,6 +95,34 @@ export function enchufadasDe(vivo, previas, ahora) {
 }
 
 const hm = (d) => (d ? new Date(d).toLocaleTimeString('es-CL', { timeZone: 'America/Santiago', hour: '2-digit', minute: '2-digit' }) : '—');
+const TIC_MS = 15500; // con prisa: algo más que la mitad de los 30 s entre órdenes a una pistola
+
+/// Rechazos seguidos del login, uno por pasada; una lectura buena reinicia la cuenta.
+export function contarRechazos() {
+  let seguidos = 0;
+  return {
+    bien() { seguidos = 0; },
+    /// true = pausar: login sin token (sin código) al tiro; 401/403 recién al segundo seguido.
+    falla(e) { return e.status == null || ++seguidos >= 2; },
+  };
+}
+
+/// Espera entre pasadas. Mientras [prisa]() lo pida, cada [paso] ms llama a [tic] (leer el vivo) sin hacer la pasada.
+export async function esperarConPrisa({ ms, paso = TIC_MS, prisa, tic, dormir, ahora = Date.now }) {
+  const fin = ahora() + ms;
+  let fallo = false; // [tic] devolvió false: no se insiste hasta la próxima pasada completa
+  while (ahora() < fin) {
+    if (fallo || !prisa()) return dormir(Math.max(0, fin - ahora()));
+    await dormir(paso);
+    if (ahora() < fin) fallo = (await tic()) === false;
+  }
+}
+
+/// Las líneas en vivo de la API como { pistola: { estado, error, soc, kw, dato, conectado } }.
+const vivoDeLineas = (lineas) => Object.fromEntries(lineas.filter((m) => m.pistola).map((m) => [m.pistola, {
+  estado: m.estado, error: m.error, soc: m.soc, kw: m.kw, dato: m.dato ? m.dato.getTime() : null, conectado: m.conectado,
+}]));
+
 const aMs = (t) => (t?.toMillis ? t.toMillis() : typeof t === 'number' ? t : null);
 const ayer = (d) => diaChile(new Date(d.getTime() - 86400000));
 const mediana = (a) => (a.length ? [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)] : null);
@@ -229,11 +258,10 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
   // Órdenes de la app: solo en el robot en vivo (loop) y escribiendo; en --probar nunca.
   let cerrarOrdenes = () => {};
   let escuchando = false; // sin escucha de órdenes, el inicio automático no pide nada
+  const vivoDe = (p) => (vivo[p] && vivoLeido ? { estado: vivo[p].estado, leido: vivoLeido } : null);
   if (escribe && vueltas == null) {
     try {
-      cerrarOrdenes = await escucharComandos(db, s, {
-        vivoDe: (p) => (vivo[p] && vivoLeido ? { estado: vivo[p].estado, leido: vivoLeido } : null),
-      });
+      cerrarOrdenes = await escucharComandos(db, s, { vivoDe });
       escuchando = true;
     } catch (e) {
       console.log(`Dhemax: no pude escuchar las órdenes de la app (${String(e.message).slice(0, 80)})`);
@@ -245,26 +273,27 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
   if (escribe && vueltas == null) {
     try {
       const { SimuladorInicio, dependenciasFirestore } = await import('./inicio_auto.mjs');
-      inicioAuto = new SimuladorInicio({ ...dependenciasFirestore(db), escuchando });
+      const comandos = new ComandosDhemax(s);
+      const mandar = (p) => iniciarDelRobot(db, comandos, p, { ahora: Date.now, log: console.log, vivoDe });
+      inicioAuto = new SimuladorInicio({ ...dependenciasFirestore(db), escuchando, mandar });
     } catch (e) {
       console.log(`Inicio auto: no se pudo cargar (${String(e.code ?? e.name).slice(0, 40)})`);
     }
   }
 
+  const rechazos = contarRechazos();
   for (;;) {
     const ahora = new Date();
     let vivoFresco = false; // ¿esta pasada leyó bien el vivo?
     try {
       // En vivo, en cada pasada.
       const v = await s.enVivo();
-      const nuevoVivo = {};
-      for (const m of v) {
-        if (!m.pistola) continue;
-        const dato = m.dato ? m.dato.getTime() : null;
-        const antes = datosVivo.get(m.pistola);
-        if (dato && antes && dato > antes && /charg/i.test(m.estado ?? '')) intervalos.push(Math.round((dato - antes) / 1000));
-        if (dato) datosVivo.set(m.pistola, dato);
-        nuevoVivo[m.pistola] = { estado: m.estado, error: m.error, soc: m.soc, kw: m.kw, dato, conectado: m.conectado };
+      rechazos.bien();
+      const nuevoVivo = vivoDeLineas(v);
+      for (const [p, x] of Object.entries(nuevoVivo)) {
+        const antes = datosVivo.get(p);
+        if (x.dato && antes && x.dato > antes && /charg/i.test(x.estado ?? '')) intervalos.push(Math.round((x.dato - antes) / 1000));
+        if (x.dato) datosVivo.set(p, x.dato);
       }
       vivo = nuevoVivo;
       vivoLeido = Date.now();
@@ -325,7 +354,7 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
         ultimoAviso = Date.now();
         if (escribe) await anotarError(db, e);
       }
-      if (loginRechazado && escribe) {
+      if (loginRechazado && rechazos.falla(e) && escribe) {
         await ref.set({ ok: false, error, pausaHasta: FS.Timestamp.fromMillis(Date.now() + PAUSA_LOGIN_MS),
           avisoError: FS.Timestamp.fromMillis(ultimoAviso), actualizado: FS.FieldValue.serverTimestamp() }, { merge: true });
         await control({ ok: false, error: `${error} (en pausa 1 h)`, cargando: 0, cargas: Object.keys(cargas).length, medicion: null });
@@ -450,7 +479,22 @@ export async function correrDhemax({ db = null, probar = false, cada = 60, minut
     n++;
     if (vueltas != null && n >= vueltas) break;
     if (Date.now() + cada * 1000 > finMs) break;
-    await new Promise((r) => setTimeout(r, Math.max(0, cada * 1000 - gastoInicio)));
+    await esperarConPrisa({
+      ms: Math.max(0, cada * 1000 - gastoInicio),
+      prisa: () => vivoFresco && inicioAuto?.prisa === true,
+      dormir: (t) => new Promise((r) => setTimeout(r, t)),
+      tic: async () => {
+        try {
+          vivo = vivoDeLineas(await s.enVivo());
+        } catch {
+          return false; // la pasada completa anota la falla
+        }
+        vivoLeido = Date.now();
+        enchufadasPrev = enchufadasDe(vivo, enchufadasPrev, vivoLeido);
+        const enviar = Date.now() + 2 * cada * 1000 < finMs;
+        await inicioAuto.pasada(vivo, vivoLeido, { enviar, cargas, enchufadas: enchufadasPrev });
+      },
+    });
   }
   cerrarOrdenes();
   await inicioAuto?.terminar();
