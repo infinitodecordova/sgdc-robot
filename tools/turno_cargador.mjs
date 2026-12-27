@@ -1,15 +1,18 @@
-// Por turnos dentro del cargador, solo nocturno (27-12, tasks/plan-inicio-automatico.md). L y R de un mismo número
-// comparten cargador: juntos cargan a poco más de la mitad. Lógica pura que usa inicio_auto.mjs (no lee ni manda nada).
-// El % de los primeros minutos puede ser falso (96–100 con dato de horas antes): solo se cree un 95 comprobado.
+// Por turnos dentro del cargador (27-12, tasks/plan-inicio-automatico.md). L y R de un mismo número comparten
+// cargador: juntos cargan a poco más de la mitad. Lógica pura que usa inicio_auto.mjs (no lee ni manda nada).
+// Al encender se elige (config/inicioAuto.espera): 0 = iniciar todo, o esperar a que la compañera llegue a 90, 95 o 97 %.
+// El % de los primeros minutos puede ser falso (96–100 con dato de horas antes): solo se cree un % comprobado.
 
-export const LIBERA_PCT = 95; // la compañera libera el cargador desde este %
+export const ESPERAS = [0, 90, 95, 97];
+export const ESPERA_NOCHE = 95; // sin opción válida: de noche se espera el 95 y de día se inicia todo
 export const CARGA_MIN_MS = 5 * 60000; // antes de esto su % no se cree
-const DATOS_ALTOS = 3; // datos seguidos sobre el 95, con hora de dato distinta
+const DATOS_ALTOS = 3; // datos seguidos sobre el % elegido, con hora de dato distinta
+const DATOS_GUARDADOS = 40; // últimos datos de la carga por pistola
 const ALTOS_SPAN_MS = 2 * 60000; // que abarquen al menos esto
 export const TASA_SOLA = 0.65; // % por minuto de un bus solo en el cargador (medido 26 y 27-12)
 export const RELEVO_MIN = 5; // minutos entre que libera y parte el otro
-export const LIMITE_HORA = 6; // 06:00 de Chile: después no se espera
-export const META_PROPIA = 97; // % que debe alcanzar el que espera
+/// Hora de Chile desde la que no se espera (`dia`: días después del día del turno) y % que debe alcanzar el que espera.
+const LIMITES = { AM: { dia: 0, hora: 17, min: 30, meta: 95 }, PM: { dia: 1, hora: 6, min: 0, meta: 97 } };
 export const PCT_DESCONOCIDO = 40;
 export const DATO_PEGADO_MS = 15 * 60000; // compañera cargando sin dato nuevo: aviso
 const SUSPENDIDA_MS = 5 * 60000; // Suspended* más que esto libera
@@ -25,7 +28,7 @@ export const SUSPENDIDA = /^suspendedev(se)?$/i;
 const SIN_CARGA = /^(available|finishing|preparing)$/i;
 const FUERA = /^(faulted|unavailable|reserved)$/i;
 /// Lo que se olvida de una pistola sin conexión o sin lecturas: puede haber cambiado el bus.
-const olvido = () => ({ libres: 0, fuera: null, vioSinCarga: false, vista: null, suspendida: null, dato: null, soc: null, altos: [] });
+const olvido = () => ({ libres: 0, fuera: null, vioSinCarga: false, vista: null, suspendida: null, dato: null, soc: null, datos: [] });
 
 /// El cargador muestra la carga partida. SuspendedEV también puede ser carga real (26-12).
 export const cargandoYa = (v) => v?.conectado === true && (CHARGING.test(v.estado ?? '') || SUSPENDIDA.test(v.estado ?? ''));
@@ -36,23 +39,32 @@ export const conEnergia = (c) => c.kwh >= KWH_MINIMO;
 /// La otra pistola del mismo cargador (B9-L ↔ B9-R). No confundir con la fila (A n + B n).
 export const companera = (pistola) => pistola.slice(0, -1) + (pistola.endsWith('L') ? 'R' : 'L');
 
-/// 06:00 (hora de Chile) de la mañana siguiente al día del turno 'AAAAMMDD_PM', en ms.
-export function limiteNocturnoMs(turno) {
+/// % que se espera de la compañera en este turno; 0 = no se espera. Solo vale un número exacto de la lista.
+export function esperaDe(cfg, turno) {
+  const v = cfg?.espera;
+  return ESPERAS.includes(v) ? v : String(turno).endsWith('_PM') ? ESPERA_NOCHE : 0;
+}
+
+const limiteDe = (turno) => LIMITES[turno.endsWith('_PM') ? 'PM' : 'AM'];
+
+/// Hora desde la que no se espera, en ms: 17:30 del día (turno AM) o 06:00 de la mañana siguiente (PM), hora de Chile.
+export function limiteMs(turno) {
+  const { dia, hora, min } = limiteDe(turno);
   const [y, m, d] = [turno.slice(0, 4), turno.slice(4, 6), turno.slice(6, 8)].map(Number);
   let ms;
   for (const desfase of [3, 4]) { // Chile es UTC-3 (verano) o UTC-4
-    ms = Date.UTC(y, m - 1, d + 1, LIMITE_HORA + desfase);
+    ms = Date.UTC(y, m - 1, d + dia, hora + desfase, min);
     const h = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Santiago', hourCycle: 'h23', hour: '2-digit' }).format(ms);
-    if (Number(h) === LIMITE_HORA) break;
+    if (Number(h) === hora) break;
   }
   return ms;
 }
 
 /// ¿Esperar a la compañera hace pasar el límite? % desconocido = PCT_DESCONOCIDO.
-export function esUrgente({ ahora, turno, pctCompanera, pctPropio }) {
+export function esUrgente({ ahora, turno, espera, pctCompanera, pctPropio }) {
   const falta = (meta, pct) => Math.max(0, meta - (pct ?? PCT_DESCONOCIDO)) / TASA_SOLA;
-  const min = falta(LIBERA_PCT, pctCompanera) + RELEVO_MIN + falta(META_PROPIA, pctPropio);
-  return ahora + min * 60000 > limiteNocturnoMs(turno);
+  const min = falta(espera, pctCompanera) + RELEVO_MIN + falta(limiteDe(turno).meta, pctPropio);
+  return ahora + min * 60000 > limiteMs(turno);
 }
 
 /// Cuál parte primero de las dos de un cargador (para sort). [x] = { pistola, abierto, pct, desde }.
@@ -68,7 +80,7 @@ export function prioridad(a, b) {
 /// Lo que se ha visto de cada pistola en esta corrida. Se alimenta en cada lectura del vivo.
 export class HistorialCargador {
   constructor() {
-    this.pistolas = new Map(); // pistola → { leido, libres, fuera, vioSinCarga, vista, suspendida, dato, soc, altos: [dato ms] }
+    this.pistolas = new Map(); // pistola → { leido, libres, fuera, vioSinCarga, vista, suspendida, dato, soc, datos: [{ t, soc }] }
   }
 
   observar(vivo, vivoLeido) {
@@ -81,7 +93,7 @@ export class HistorialCargador {
       if (v?.conectado !== true) continue;
       h.fuera = FUERA.test(v.estado ?? '') ? (h.fuera ?? vivoLeido) : null;
       if (!cargandoYa(v)) {
-        Object.assign(h, { vioSinCarga: true, vista: null, suspendida: null, dato: null, altos: [] });
+        Object.assign(h, { vioSinCarga: true, vista: null, suspendida: null, dato: null, datos: [] });
         h.libres = SIN_CARGA.test(v.estado ?? '') ? h.libres + 1 : 0;
         continue;
       }
@@ -91,8 +103,8 @@ export class HistorialCargador {
       if (v.dato == null || (h.dato != null && v.dato <= h.dato)) continue;
       h.dato = v.dato;
       h.soc = v.soc;
-      if (v.soc >= LIBERA_PCT) h.altos.push(v.dato);
-      else h.altos = [];
+      h.datos.push({ t: v.dato, soc: v.soc }); // se cuenta al consultar: el % elegido puede cambiar a mitad de turno
+      if (h.datos.length > DATOS_GUARDADOS) h.datos.shift();
     }
   }
 
@@ -123,11 +135,13 @@ export class HistorialCargador {
     return h.vioSinCarga ? Math.max(h.vista, informe) : informe;
   }
 
-  /// 95 % comprobado: carga de 5 min o más y 3 datos seguidos ≥ 95, posteriores al inicio, que abarquen 2 min.
-  comprobado(pistola, d) {
+  /// [pct] comprobado: carga de 5 min o más y 3 datos seguidos ≥ pct, posteriores al inicio, que abarquen 2 min.
+  comprobado(pistola, d, pct = ESPERA_NOCHE) {
     const inicio = this.inicioCarga(pistola, d);
     if (inicio == null) return false;
-    const altos = this.pistolas.get(pistola).altos.filter((t) => t > inicio);
+    const { datos } = this.pistolas.get(pistola);
+    // Solo la racha final: un dato bajo el % reinicia la cuenta.
+    const altos = datos.slice(datos.findLastIndex((x) => !(x.soc >= pct)) + 1).map((x) => x.t).filter((t) => t > inicio);
     const ultimo = altos.at(-1);
     return altos.length >= DATOS_ALTOS && ultimo - altos[0] >= ALTOS_SPAN_MS &&
       ultimo - inicio >= CARGA_MIN_MS && d.ahora - ultimo <= DATO_PEGADO_MS;

@@ -37,7 +37,7 @@
 // anota qué carga habría iniciado; 'activo' manda, solo para las pistolas y el turno indicados, la orden de iniciar
 // directo (iniciarDelRobot, con tope propio). Mientras insiste o espera que parta (inicioAuto.prisa), entre pasadas lee
 // el vivo cada ~15 s (un GET de las 26 pistolas; no lee Firestore ni el informe).
-// En el nocturno L y R de un cargador parten de a una (turno_cargador.mjs); una pistola en espera no activa esa prisa.
+// Con la opción de espera, L y R de un cargador parten de a una (turno_cargador.mjs); una en espera no activa esa prisa.
 //
 // Probar en el PC (no escribe nada; si faltan, pide usuario y clave):
 //   node dhemax_sync.mjs --probar                                   una pasada
