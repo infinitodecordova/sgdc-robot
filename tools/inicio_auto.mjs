@@ -27,12 +27,21 @@
 // partir (agotado, Finishing, carga en la conexión) deja un aviso en `errores`.
 // Registro: privado/inicioAuto { casos: [{ modo, pistola, ppu, turno, reservadaVista, decidido, intentos, ultimoIntento,
 // fin, resultado, minutos, liberada?, sgdc? }] }. El log es público: nunca patentes, nombres ni mensajes de error crudos.
+// Solo en turno PM (27-12, turno_cargador.mjs), L y R de un número cargan de a una (comparten cargador): la segunda espera
+// un 95 % comprobado de su compañera o que quede libre; si las dos esperan parte la de mayor %; no se espera si con eso
+// se pasa de las 06:00. Compañera averiada o fuera de servicio 5 min = libre. Dato pegado o sin conexión 15 min: un aviso.
+// % anotado; si falta, SoC de digicar/flota (1 lectura, solo con una espera o un empate). En AM y en las órdenes manuales
+// nada cambia.
 // Pruebas: cd tools && node --test inicio_auto.test.mjs
 
 import { turnoManual, ultimoCierre } from './auto_correccion.mjs';
 import { PISTOLAS } from './dhemax_cruce.mjs';
 import { sinCargaVieja } from './cuadra.mjs';
 import { recorteSeguro } from './log_seguro.mjs';
+import {
+  HistorialCargador, cargandoYa, cargasDesde, companera, conEnergia, esUrgente, prioridad,
+  HOLGURA_ENCHUFE_MS, SUSPENDIDA,
+} from './turno_cargador.mjs';
 
 export const MAX_CASOS = 200;
 export const MAX_INTENTOS = 10;
@@ -57,13 +66,17 @@ const DETENIDA_MS = 10 * 60000; // detener de una persona: no se inicia esa pist
 const MODO_CADA_MS = 5 * 60000; // se enciende desde la Grilla de la app (el doc trae además por/porNombre/en: se ignoran)
 const TURNO_CACHE_MS = 5 * 60000;
 const BUS_CACHE_MS = 3 * 60000;
+const BUS_ESPERA_CACHE_MS = 15 * 60000; // bus de una pistola en espera, o leído solo por su %
 const TOPE_PASADA_MS = 15000;
 const RTDB_TOPE_MS = 10000;
+const SOC_CACHE_MS = 10 * 60000; // digicar/flota leído para el SoC
+const SOC_VIGENTE_MS = 12 * 60 * 60000; // uno con fecha más vieja no dice cuánto tiene ahora
+const PCT_DUDOSO = 96; // un % inicial anotado desde aquí puede ser el falso de los primeros segundos
+const SIN_CONEXION_MS = 15 * 60000; // compañera sin conexión con la otra esperando: aviso
+const AVISO_REINTENTO_MS = 5 * 60000; // aviso de una sola vez que no se pudo escribir
 const ORDENES_APAGADAS = 'órdenes a los cargadores apagadas';
 const TURNO_CAMBIO = 'el turno cambió';
-const HOLGURA_ENCHUFE_MS = 2 * 60000; // carga que partió desde 2 min antes de la hora de enchufe = de esta conexión
 const MANUAL_RECIENTE_MS = 3 * 60000; // iniciar de una persona en la misma pistola: no se pisa
-const KWH_MINIMO = 0.5; // un registro del informe con menos es un inicio fallido, no una carga
 const YA_CARGO = 'ya hubo una carga en esta conexión';
 const DETENIDA = 'detenida por una persona';
 const ACTIVACION_VIEJA = 'activación anterior a este inicio de turno';
@@ -79,7 +92,6 @@ const OCUPADA = new Set(['reservado', 'cargando', 'ocupado']);
 const CON_INCIDENCIA = new Set(['CORTE', 'FALLA_CARGADOR']); // permiten una segunda carga en el turno
 const PREPARING = /^preparing$/i;
 const CHARGING = /^charging$/i;
-const SUSPENDIDA = /^suspendedev(se)?$/i;
 
 export const modoDe = (doc) => (['simular', 'activo'].includes(doc?.modo) ? doc.modo : 'apagado');
 
@@ -115,16 +127,10 @@ const activacionVieja = (cfg, desdeMs) => desdeMs == null || !(aMs(cfg?.en) >= d
 
 /// ¿Ya cargó con este enchufe? [cargas] = informe Dhemax ({ tr: { p, ini } }); [desde] = cuándo se enchufó (ms).
 const huboCarga = (cargas, pistola, desde) => desde != null && cargasDesde(cargas, pistola, desde).some(conEnergia);
-const cargasDesde = (cargas, pistola, desde) =>
-  Object.values(cargas ?? {}).filter((c) => c.p === pistola && c.ini >= desde - HOLGURA_ENCHUFE_MS);
-const conEnergia = (c) => c.kwh >= KWH_MINIMO;
 /// Transacción de nuestra orden que ya terminó sin energía. El informe no trae motivo de término: no se distingue un
 /// inicio fallido de una detención en el cargador, así que se deja de insistir.
 const terminadaSinEnergia = (x, caso, ahora) =>
   x.ini >= caso.decidido - HOLGURA_ORDEN_MS && !conEnergia(x) && ahora - (x.fin ?? x.ini) >= GRACIA_MS;
-
-/// El cargador muestra la carga partida. SuspendedEV también puede ser carga real (26-12).
-const cargandoYa = (v) => v?.conectado === true && (CHARGING.test(v.estado ?? '') || SUSPENDIDA.test(v.estado ?? ''));
 
 /// ¿Se habría iniciado la carga? { iniciar: true } o { no: 'motivo corto' }. [bus] = doc del semáforo (null = no existe);
 /// [turno] = { turno: 'AAAAMMDD_AM|PM' | null, cierreMs }.
@@ -149,15 +155,20 @@ const listar = (mapa) => [...mapa].map(([k, n]) => `${k} ${n}`).join(', ') || 'n
 
 /// Memoria de la corrida. Dependencias: leerModo (config/inicioAuto), leerCasos, guardarCasos, leerPatio
 /// ({ pistolas, actualizado }), leerBus(ppu), leerTurno ({ turno, cierreMs, desdeMs }), pedirInicio, avisar, ahora, log,
-/// leerConexiones / guardarConexiones ({ visto, libres: [pistola], enchufadas: { pistola: { desde, usada } } }).
+/// leerConexiones / guardarConexiones ({ visto, libres: [pistola], enchufadas: { pistola: { desde, usada } } }),
+/// leerDigicar ({ ppu: { soc, fecha } }).
 export class SimuladorInicio {
   constructor({
     leerModo, leerCasos, guardarCasos, leerPatio, leerBus, leerTurno, pedirInicio, avisar, escuchando = true,
-    leerConexiones, guardarConexiones, mandar, avisarPartida,
+    leerConexiones, guardarConexiones, mandar, avisarPartida, leerDigicar,
     ahora = Date.now, log = console.log, topeMs = TOPE_PASADA_MS,
   }) {
     Object.assign(this, { leerModo, leerCasos, guardarCasos, leerPatio, leerBus, leerTurno, pedirInicio, avisar, escuchando, ahora, log, topeMs });
-    Object.assign(this, { leerConexiones, guardarConexiones, mandar, avisarPartida });
+    Object.assign(this, { leerConexiones, guardarConexiones, mandar, avisarPartida, leerDigicar });
+    this.historial = new HistorialCargador(); // % y estados vistos en esta corrida (para la compañera)
+    this.socs = null; // { buses: digicar/flota.buses, leido }: 1 lectura sirve para todos
+    this.avisados = new Map(); // tipo|pistola|turno → { hecho, intento }: avisos de una sola vez
+    this.sinConexion = new Map(); // pistola → { desde, visto }: compañera sin conexión con la otra esperando
     this.enVuelo = new Map(); // pistola → orden mandada y sin respuesta
     this.prisa = false; // hay algo por confirmar o insistiendo: dhemax_sync lee el vivo más seguido
     // pistola → { libre: ms } | { desde, conocida }: conocida = se la vio libre antes de enchufarse (o está guardado).
@@ -269,6 +280,7 @@ export class SimuladorInicio {
   #observar(vivo, vivoLeido, ahora) {
     if (vivoLeido == null || ahora - vivoLeido > VIVO_FRESCO_MS) return;
     this.visto = vivoLeido;
+    this.historial.observar(vivo, vivoLeido);
     for (const [pistola, v] of Object.entries(vivo)) {
       if (v?.conectado !== true) continue;
       const estado = v.estado ?? '';
@@ -425,7 +437,7 @@ export class SimuladorInicio {
     ].filter((n) => this.#mira(n)));
     for (const n of this.motivos.keys()) if (!nombres.has(n)) this.motivos.delete(n);
     const vistas = new Map();
-    const listas = []; // modo activo: las que podrían pedir en esta pasada
+    const listas = []; // las que podrían pedir (o anotar) en esta pasada
     for (const pistola of [...nombres].sort()) {
       if (!this.casos) break; // hay que releer el registro
       const p = patio[pistola];
@@ -447,7 +459,150 @@ export class SimuladorInicio {
       else if (listas.length === antes) this.motivos.delete(pistola);
     }
     this.vistas = vistas;
-    if (listas.length && this.casos) await this.#pedirListas(listas, paso, ahora);
+    if (!listas.length || !this.casos) return;
+    const turnadas = await this.#porCargador(listas, paso, patio, ahora);
+    if (this.modo !== 'activo') for (const x of turnadas) this.#anotarSimulado(x, ahora);
+    else if (turnadas.length) await this.#pedirListas(turnadas, paso, ahora);
+  }
+
+  /// Solo nocturno: L y R comparten cargador y cargan de a una. Deja las que pueden partir ya; `urgente` = no respeta
+  /// la espera (límite de las 06:00); `detras` = sale solo si su compañera, que va primero, no pudo.
+  async #porCargador(listas, paso, patio, ahora) {
+    const { turno, cierreMs = null } = this.turno.dato;
+    if (!turno.endsWith('_PM')) return listas;
+    const pct = (pistola) => this.#pct(patio[pistola]?.ppu, cierreMs, ahora);
+    const propio = (pistola) => this.#pct(patio[pistola]?.ppu, cierreMs, ahora, true);
+    const esperas = new Map(); // pistola → motivo
+    for (const x of listas) {
+      const e = this.#esperaCompanera(x, paso, ahora);
+      if (e) esperas.set(x.pistola, e);
+    }
+    for (const x of listas) {
+      const otra = listas.find((y) => y.pistola === companera(x.pistola));
+      if (!otra || esperas.has(x.pistola) || esperas.has(otra.pistola) || x.detras || otra.detras) continue;
+      const datos = async (y) => ({
+        pistola: y.pistola, abierto: y.abierto, pct: await propio(y.pistola),
+        desde: paso.enchufadas?.[y.pistola]?.desde ?? this.conex.get(y.pistola)?.desde ?? null,
+      });
+      const [primera, segunda] = prioridad(await datos(x), await datos(otra)) < 0 ? [x, otra] : [otra, x];
+      segunda.detras = primera.pistola;
+    }
+    const pasan = [];
+    for (const x of listas) {
+      const espera = esperas.get(x.pistola) ?? (x.detras ? { texto: `espera: parte primero ${x.detras}` } : null);
+      if (!espera) {
+        pasan.push(x);
+        continue;
+      }
+      const q = companera(x.pistola);
+      const datos = this.#datosCarga(q, paso, ahora);
+      const pctCompanera = cargandoYa(paso.vivo[q]) ? this.historial.pctConfiable(q, datos) ?? (await pct(q)) : await pct(q);
+      x.urgente = !espera.fija && esUrgente({ ahora, turno, pctCompanera, pctPropio: await propio(x.pistola) });
+      if (x.urgente) pasan.push({ ...x, detras: null });
+      else {
+        if (espera.pegado) {
+          await this.#avisarUnaVez('pegado', q, turno,
+            `el % del cargador no cambia hace más de 15 min y ${x.pistola} sigue esperando`, ahora);
+        }
+        if (espera.fija && this.#sinConexionLarga(q, ahora)) {
+          await this.#avisarUnaVez('sinconexion', q, turno,
+            `sin conexión hace más de 15 min y ${x.pistola} sigue esperando`, ahora);
+        }
+        // Detrás de la otra: se intenta solo si aquella no puede (lo decide #pedirListas).
+        if (!esperas.has(x.pistola) && this.modo === 'activo') pasan.push(x);
+        else this.#motivo(x.pistola, espera.texto);
+      }
+    }
+    return pasan;
+  }
+
+  #datosCarga(pistola, paso, ahora) {
+    return { cargas: paso.cargas, enchufe: paso.enchufadas?.[pistola]?.desde ?? this.conex.get(pistola)?.desde ?? null, ahora };
+  }
+
+  /// Por qué esta pistola no puede partir por su compañera: { texto, fija?, pegado? } o null. `fija` = ni el límite la salta.
+  #esperaCompanera(x, paso, ahora) {
+    const q = companera(x.pistola);
+    const v = paso.vivo[q];
+    if (v?.conectado !== true) return { texto: `espera: ${q} sin conexión`, fija: true };
+    this.sinConexion.delete(q);
+    const suyo = this.#delModo().find((c) => !c.fin && c.pistola === q);
+    if (this.enVuelo.has(q)) return { texto: `espera: orden a ${q} sin respuesta` };
+    // Orden reciente o transacción recién registrada: puede estar por partir.
+    if (suyo && (ahora - suyo.ultimoIntento < GRACIA_MS ||
+      cargasDesde(paso.cargas, q, suyo.decidido).some((c) => ahora - c.ini < GRACIA_MS))) {
+      return { texto: `espera: ${q} recién pedida` };
+    }
+    if (cargandoYa(v)) {
+      const datos = this.#datosCarga(q, paso, ahora);
+      if (this.historial.suspendidaLarga(q, ahora) || this.historial.comprobado(q, datos)) return null;
+      return { texto: `espera: ${q} cargando`, pegado: this.historial.datoPegado(q, datos) };
+    }
+    if (this.historial.fueraLarga(q, ahora)) return null; // averiada o fuera de servicio
+    if (paso.faltaVer.has(q)) return { texto: `espera: falta ver la reserva de ${q}` };
+    if (!this.historial.libre(q)) return { texto: `espera: falta ver libre ${q}` };
+    return null;
+  }
+
+  /// % de un bus: el inicial anotado en este turno o, si no, el SoC con fecha de digiCAR. null = no se sabe.
+  /// [propio] (prioridad y límite del que espera): un anotado de 96 o más no se cree.
+  async #pct(ppu, cierreMs, ahora, propio = false) {
+    if (!PATENTE.test(ppu ?? '')) return null;
+    let e = [...this.buses].filter(([k]) => k.endsWith(`|${ppu}`)).map(([, x]) => x).sort((a, b) => b.leido - a.leido)[0];
+    if (!e || ahora - e.leido >= BUS_ESPERA_CACHE_MS) {
+      let bus = null;
+      try {
+        bus = await this.leerBus(ppu);
+      } catch (err) {
+        this.log(`Inicio auto: no se pudo leer un bus para su % (${codigo(err)})`); // queda desconocido un rato
+      }
+      e = { bus, leido: ahora };
+      this.buses.set(`|${ppu}`, e);
+    }
+    const anotado = e.bus ? sinCargaVieja(e.bus, cierreMs).pctInicial : null;
+    if (anotado != null && !(propio && anotado >= PCT_DUDOSO)) return anotado;
+    if ((!this.socs || ahora - this.socs.leido >= SOC_CACHE_MS) && this.leerDigicar) {
+      let buses = {};
+      try {
+        buses = (await this.leerDigicar()) ?? {};
+      } catch (err) {
+        this.log(`Inicio auto: no se pudo leer digiCAR (${codigo(err)})`);
+      }
+      this.socs = { buses, leido: ahora };
+    }
+    const b = this.socs?.buses[ppu];
+    const fecha = aMs(b?.fecha);
+    return fecha != null && ahora - fecha <= SOC_VIGENTE_MS ? b.soc ?? null : null;
+  }
+
+  /// ¿Lleva más de 15 min sin conexión mientras la otra espera? Si se dejó de mirar, la cuenta parte de nuevo.
+  #sinConexionLarga(pistola, ahora) {
+    let x = this.sinConexion.get(pistola);
+    if (!x || ahora - x.visto > SEGUIDAS_MS) this.sinConexion.set(pistola, (x = { desde: ahora }));
+    x.visto = ahora;
+    return ahora - x.desde > SIN_CONEXION_MS;
+  }
+
+  /// Un aviso por tipo, pistola y turno. Si no se pudo escribir se reintenta más tarde.
+  async #avisarUnaVez(tipo, pistola, turno, motivo, ahora) {
+    const clave = `${tipo}|${pistola}|${turno}`;
+    const previo = this.avisados.get(clave);
+    if (this.modo !== 'activo' || previo?.hecho || (previo && ahora - previo.intento < AVISO_REINTENTO_MS)) return;
+    this.avisados.set(clave, { hecho: await this.#avisar(pistola, turno, motivo, tipo), intento: ahora });
+  }
+
+  #anotarSimulado({ abierto, nuevo }, ahora) {
+    const { pistola } = nuevo;
+    this.motivos.delete(pistola);
+    this.casos = (abierto ? this.casos.map((c) => (c === abierto ? nuevo : c)) : [...this.casos, nuevo]).slice(-MAX_CASOS);
+    if (abierto) {
+      this.pendiente = true;
+      this.log(`Inicio auto (simular): ${pistola} repetiría (intento ${nuevo.intentos}/${MAX_INTENTOS})`);
+    } else {
+      this.sucio = true;
+      this.resumen.decididas++;
+      this.log(`Inicio auto (simular): ${pistola} habría iniciado a las ${hora(ahora)} (intento 1/${MAX_INTENTOS})`);
+    }
   }
 
   /// Candidata que pasó lo del patio y el cargador: turno, intentos y bus. Devuelve el motivo del "no" o null.
@@ -512,7 +667,9 @@ export class SimuladorInicio {
       return e;
     };
     let e = this.buses.get(clave);
-    if (!e || ahora - e.leido >= BUS_CACHE_MS) e = await leer();
+    // Esperando a la compañera se relee menos (puede ser toda la noche); antes de pedir se relee igual.
+    const vigencia = this.motivos.get(pistola)?.startsWith('espera') ? BUS_ESPERA_CACHE_MS : BUS_CACHE_MS;
+    if (!e || ahora - e.leido >= vigencia) e = await leer();
     const r = evaluarInicio({ ...datos, bus: e.bus, turno });
     if (r.no) return r.no;
     if (activo && !CON_INCIDENCIA.has(this.buses.get(clave).bus?.incidencia) &&
@@ -524,40 +681,37 @@ export class SimuladorInicio {
       modo: this.modo, pistola, ppu, turno: turno.turno, reservadaVista: vista.desde, decidido: ahora, intentos: 1,
       ultimoIntento: ahora, fin: null, resultado: null, minutos: null,
     };
-    if (activo) {
-      // Antes de pedir un inicio de verdad, el bus sin caché (solo el de la elegida). null = sigue en orden.
-      const releer = async () => (e.leido === ahora ? null : evaluarInicio({ ...datos, bus: (await leer()).bus, turno }).no ?? null);
-      listas.push({ abierto, nuevo, releer, intentos: previos + (abierto?.intentos ?? 0), espera: abierto?.ultimoIntento ?? vista.desde });
-      return null;
-    }
-    this.casos = (abierto ? this.casos.map((c) => (c === abierto ? nuevo : c)) : [...this.casos, nuevo]).slice(-MAX_CASOS);
-    if (abierto) {
-      this.pendiente = true;
-      this.log(`Inicio auto (simular): ${pistola} repetiría (intento ${nuevo.intentos}/${MAX_INTENTOS})`);
-    } else {
-      this.sucio = true;
-      this.resumen.decididas++;
-      this.log(`Inicio auto (simular): ${pistola} habría iniciado a las ${hora(ahora)} (intento 1/${MAX_INTENTOS})`);
-    }
+    // Antes de pedir un inicio de verdad, el bus sin caché (solo el de la elegida). null = sigue en orden.
+    const releer = async () => (e.leido === ahora ? null : evaluarInicio({ ...datos, bus: (await leer()).bus, turno }).no ?? null);
+    listas.push({
+      pistola, abierto, nuevo, releer, intentos: previos + (abierto?.intentos ?? 0), espera: abierto?.ultimoIntento ?? vista.desde,
+    });
     return null;
   }
 
   /// Modo activo: todas las listas de la pasada, primero las que llevan menos intentos (para el cupo) y luego las que más
-  /// esperan. Cada orden queda guardada antes de salir.
+  /// esperan; las que van detrás de su compañera o saltan la espera, al final. Cada orden queda guardada antes de salir.
   async #pedirListas(listas, paso, ahora) {
-    listas.sort((a, b) => a.intentos - b.intentos || a.espera - b.espera);
+    const orden = (x) => (x.detras ? 2 : x.urgente ? 1 : 0);
+    listas.sort((a, b) => orden(a) - orden(b) || a.intentos - b.intentos || a.espera - b.espera);
+    const pedidas = new Set();
     const primera = listas[0].nuevo.pistola;
     if (!paso.enviar) return this.#motivo(primera, 'fin de la corrida: se pide en la siguiente');
     if (!this.escuchando || !this.mandar) return this.#motivo(primera, 'el robot no escucha las órdenes (falló al partir)');
     if (ahora < this.pausaPedidos) return this.#motivo(primera, this.motivoPausa);
     for (const x of listas) {
       if (!this.casos || this.enVuelo.size >= MAX_EN_VUELO || this.ahora() < this.pausaPedidos) return;
+      if (x.detras && pedidas.has(x.detras)) {
+        this.#motivo(x.pistola, `espera: parte primero ${x.detras}`);
+        continue;
+      }
       if (await this.#pedir(x, paso, ahora)) return;
+      if (this.casos?.includes(x.nuevo)) pedidas.add(x.pistola); // quedó guardada y salió la orden
     }
   }
 
   /// El intento se guarda junto con los topes; lo que no quedó guardado no se manda. true = no probar con las demás.
-  async #pedir({ abierto, nuevo, releer }, paso, ahora) {
+  async #pedir({ abierto, nuevo, releer, urgente = false }, paso, ahora) {
     const { pistola } = nuevo;
     if (abierto?.fin) return false;
     const cambio = await releer();
@@ -570,7 +724,7 @@ export class SimuladorInicio {
     if (vencida()) return true;
     let r;
     try {
-      r = await this.pedirInicio({ caso: nuevo, anterior: abierto ?? null, casos: lista, vencida });
+      r = await this.pedirInicio({ caso: nuevo, anterior: abierto ?? null, casos: lista, vencida, urgente });
     } catch (e) {
       this.casos = null; // no se sabe si quedó guardado: se relee antes de volver a decidir
       this.#motivo(pistola, `no se pudo pedir (${codigo(e)})`);
@@ -618,11 +772,14 @@ export class SimuladorInicio {
     await this.#avisar(c.pistola, c.turno, motivo);
   }
 
-  async #avisar(pistola, turno, motivo = null) {
+  /// true = quedó escrito.
+  async #avisar(pistola, turno, motivo = null, unaVez = null) {
     try {
-      await this.avisar({ pistola, turno, motivo });
+      await this.avisar({ pistola, turno, motivo, unaVez });
+      return true;
     } catch (e) {
       this.log(`Inicio auto: no se pudo dejar el aviso (${codigo(e)})`);
+      return false;
     }
   }
 
@@ -661,7 +818,7 @@ const marcaServidor = async () => (await import('firebase-admin/firestore')).Fie
 /// UNA transacción que relee todo lo que permite mandar y guarda el intento, el tope del robot y la actividad. Solo con
 /// { ok: true } se puede mandar la orden; si no, { no, cerrar?, recargar?, general? }.
 export function pedirInicioFirestore(db, { marca = null, ahora = Date.now } = {}) {
-  return async ({ caso, anterior, casos, vencida }) => {
+  return async ({ caso, anterior, casos, vencida, urgente = false }) => {
     const fecha = marca ? marca() : await marcaServidor();
     const { pistola, ppu, turno } = caso;
     const refPedido = db.doc('robot/pedidoDhemax');
@@ -701,6 +858,18 @@ export function pedirInicioFirestore(db, { marca = null, ahora = Date.now } = {}
       const recientes = (robot.recientes ?? []).filter((x) => t - x < 3600000);
       if (recientes.length >= CUPO_ROBOT_HORA) return { no: CUPO };
       if (t - (robot.porPistola?.[pistola] ?? 0) < ENTRE_INTENTOS_MS.activo) return { no: 'recién pedida', general: false };
+      // Nocturno: la compañera del cargador tampoco puede estar partiendo (vale también tras reiniciar la corrida).
+      if (turno.endsWith('_PM') && !urgente) {
+        const q = companera(pistola);
+        const deQ = pedido?.por !== 'robot' && pedido?.pistola === q && pedido.accion === 'iniciar' ? pedidoEn : 0;
+        if (t - Math.max(deQ, topes?.porPistola?.[q] ?? 0) < MANUAL_RECIENTE_MS) {
+          return { no: 'orden manual reciente en la compañera', general: false };
+        }
+        if (t - (robot.porPistola?.[q] ?? 0) < GRACIA_MS) return { no: 'la compañera se pidió hace poco', general: false };
+        const desconocido = (guardado?.casos ?? []).some((c) => c.modo === 'activo' && !c.fin && c.pistola === q &&
+          c.turno === turno && !casos.some((m) => m.pistola === q && m.decidido === c.decidido));
+        if (desconocido) return { no: 'el registro tiene un caso abierto en la compañera', recargar: true, general: false };
+      }
       // Si el registro ya tiene ese intento, la memoria está atrasada: no se cuenta dos veces.
       const ya = (guardado?.casos ?? []).some((c) => c.modo === 'activo' && !c.fin && c.pistola === pistola && c.ppu === ppu &&
         c.turno === turno && c.intentos >= caso.intentos);
@@ -723,15 +892,23 @@ export function pedirInicioFirestore(db, { marca = null, ahora = Date.now } = {}
 }
 
 /// Aviso en ERRORES cuando deja de insistir: agotado u otro [motivo] (uno por pistola y turno; mismo formato que anotarError). Sin patente.
+/// [unaVez] ('pegado' | 'sinconexion', de la compañera): id propio y se escribe una sola vez (create), aunque ya esté resuelto.
 export function avisarFirestore(db, { marca = null } = {}) {
-  return async ({ pistola, turno, motivo = null }) => {
+  return async ({ pistola, turno, motivo = null, unaVez = null }) => {
     const { FieldValue } = await import('firebase-admin/firestore');
-    await db.collection('errores').doc(`inicio_auto_${pistola}_${turno}`).set({
+    const ref = db.collection('errores').doc(`inicio_auto_${unaVez ? `${unaVez}_` : ''}${pistola}_${turno}`);
+    const datos = {
       origen: 'robot Dhemax', donde: 'GitHub Actions · sgdc-robot',
       mensaje: `${pistola}: ${motivo ?? `${MAX_INTENTOS} intentos y la carga no partió`}. Revisa el cargador`,
       stack: '', plataforma: 'GitHub', ultima: marca ? marca() : FieldValue.serverTimestamp(), ultimoUsuario: 'robot',
       usuarios: FieldValue.arrayUnion('robot'), veces: FieldValue.increment(1), resuelto: false,
-    }, { merge: true });
+    };
+    if (!unaVez) return ref.set(datos, { merge: true });
+    try {
+      await ref.create(datos);
+    } catch (e) {
+      if (e.code !== 6) throw e; // 6 = ya existe
+    }
   };
 }
 
@@ -770,6 +947,7 @@ export function dependenciasFirestore(db) {
       await db.doc('privado/inicioAutoSgdc').set({ pistolas: { [pistola]: datos } }, { merge: true });
     },
     leerBus: async (ppu) => (await db.doc(`semaforoch/${ppu}`).get()).data() ?? null,
+    leerDigicar: async () => (await db.doc('digicar/flota').get()).data()?.buses ?? {},
     leerConexiones: async () => (await db.doc('privado/inicioAutoPistolas').get()).data() ?? null,
     guardarConexiones: async (c) => { await db.doc('privado/inicioAutoPistolas').set(c); },
     // Turno iniciado a mano y el último cierre o limpieza (lo anotado antes no cuenta).
