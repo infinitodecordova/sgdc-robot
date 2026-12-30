@@ -143,18 +143,29 @@ export const INICIO_RUTA = {
   "T1096 11R": "Metro Elisa Correa",
 };
 
+/// Respaldo por servicio + sentido de extremos que no son un lugar fijo (EXTREMOS_RESPALDO de sinoptico_local.mjs).
+export const FIN_RESPALDO = {
+  "T1094 I": "Cabezal Juanita",
+  "T1094 R": "Metro Macul",
+};
+
+export const INICIO_RESPALDO = {
+  "T1094 I": "Metro Macul",
+  "T1094 R": "Cabezal Juanita",
+};
+
 /// Lugar de una variante de ruta en [tabla] ('T1043 05I'): el de su variante y, si no está, el de otra variante del mismo servicio y
-/// sentido (la primera con lugar conocido; [codigo] puede venir sin variante: 'T1014 R'). Null si no se sabe.
-const lugarDeRuta = (tabla, codigo) => {
+/// sentido (la primera con lugar conocido; [codigo] puede venir sin variante: 'T1014 R') o el de [porServicio]. Null si no se sabe.
+const lugarDeRuta = (tabla, porServicio, codigo) => {
   const cod = normalizarCodigoRuta(codigo);
-  if (cod in tabla) return tabla[cod];
   const base = cod.replace(/ \d{2}([IR])$/, ' $1');
+  if (cod in tabla) return tabla[cod] ?? porServicio[base] ?? null;
   for (const [k, v] of Object.entries(tabla)) if (v && k.replace(/ \d{2}([IR])$/, ' $1') === base) return v;
-  return null;
+  return porServicio[base] ?? null;
 };
 
 /// Dónde termina la ruta de [codigo] ('T1043 05I'). Null si no se sabe.
-export const finDeRuta = (codigo) => lugarDeRuta(FIN_RUTA, codigo);
+export const finDeRuta = (codigo) => lugarDeRuta(FIN_RUTA, FIN_RESPALDO, codigo);
 
 /// Dónde EMPIEZA la ruta de [codigo] ('T1004 00R' → 'Terminal San Carlos'; 'T1040 00R' → 'Terminal CH'). Null si no se sabe.
-export const inicioDeRuta = (codigo) => lugarDeRuta(INICIO_RUTA, codigo);
+export const inicioDeRuta = (codigo) => lugarDeRuta(INICIO_RUTA, INICIO_RESPALDO, codigo);

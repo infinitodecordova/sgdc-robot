@@ -36,6 +36,7 @@ export const TERMINAL_CH = 'U10-TCUV01'; // Camilo Henríquez
 /// el largo queda null (sin barra) en vez de uno inventado.
 export const LARGOS_BASE = {
   'T1040 I': 15.11, 'T1040 R': 14.2, 'T1043 I': 17.12, 'T1043 R': 18.08, 'T1014 R': 17.94, 'T1096 R': 7.86, 'T1043 C0 I': 8.04,
+  'T1094 I': 25.31, 'T1094 R': 26.12, // 124 (red.cl, 30-12)
 };
 const LARGO_MAX_KM = 30; // un kmRuta mayor no se aprende (dato raro)
 const AVANCE_KM = 0.5; // ruta.km que cambia ≥ 0,5 km deja escribir como "posición" cada 3 min
