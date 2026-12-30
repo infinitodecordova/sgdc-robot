@@ -168,11 +168,11 @@ const listar = (mapa) => [...mapa].map(([k, n]) => `${k} ${n}`).join(', ') || 'n
 export class SimuladorInicio {
   constructor({
     leerModo, leerCasos, guardarCasos, leerPatio, leerBus, leerTurno, pedirInicio, avisar, escuchando = true,
-    leerConexiones, guardarConexiones, mandar, avisarPartida, leerDigicar,
+    leerConexiones, guardarConexiones, mandar, avisarPartida, leerDigicar, resolverAviso,
     ahora = Date.now, log = console.log, topeMs = TOPE_PASADA_MS,
   }) {
     Object.assign(this, { leerModo, leerCasos, guardarCasos, leerPatio, leerBus, leerTurno, pedirInicio, avisar, escuchando, ahora, log, topeMs });
-    Object.assign(this, { leerConexiones, guardarConexiones, mandar, avisarPartida, leerDigicar });
+    Object.assign(this, { leerConexiones, guardarConexiones, mandar, avisarPartida, leerDigicar, resolverAviso });
     this.historial = new HistorialCargador(); // % y estados vistos en esta corrida (para la compañera)
     this.socs = null; // { buses: digicar/flota.buses, leido }: 1 lectura sirve para todos
     this.avisados = new Map(); // tipo|pistola|turno → { hecho, intento }: avisos de una sola vez
@@ -266,8 +266,9 @@ export class SimuladorInicio {
     this.casos ??= await this.leerCasos(); // si falla, no se decide sin historial
     if (this.modo === 'activo' && !this.restaurado) await this.#restaurar(ahora);
     for (const v of Object.values(vivo)) cuenta(this.resumen.todas, recorteSeguro(v?.estado ?? 'sin estado', 20));
-    const sinCargar = this.#seguirAbiertos(paso, ahora);
+    const { sinCargar, aparecidas } = this.#seguirAbiertos(paso, ahora);
     if (this.modo === 'activo') {
+      await this.#resolverAparecidas(aparecidas, ahora);
       for (const [c, motivo] of sinCargar) {
         await this.#avisar(c.pistola, c.turno, `${motivo}: desconecta, espera un minuto y vuelve a conectar`);
       }
@@ -367,9 +368,11 @@ export class SimuladorInicio {
     return this.casos.filter((c) => (c.modo ?? 'simular') === this.modo);
   }
 
-  /// Casos abiertos según el cargador y el informe (no lee nada). Devuelve los que terminaron sin cargar.
+  /// Casos abiertos según el cargador y el informe (no lee nada). Devuelve { sinCargar: [[caso, motivo]],
+  /// aparecidas: [caso agotado cuya carga apareció después] }.
   #seguirAbiertos({ vivo, cargas }, ahora) {
     const sinCargar = [];
+    const aparecidas = [];
     const casos = this.#delModo();
     for (const c of casos) {
       const v = vivo[c.pistola];
@@ -380,6 +383,7 @@ export class SimuladorInicio {
           c.perdida = true; // el patio espera verla libre dos veces antes de reservar
           this.#cerrar(c, 'partió', ahora);
         }
+        if (this.#aparecio(c, v, cargas, casos)) aparecidas.push(c);
         continue;
       }
       const estado = v?.estado ?? '';
@@ -393,7 +397,36 @@ export class SimuladorInicio {
         sinCargar.push([c, sinEnergia ? INICIO_SIN_ENERGIA : SIN_CARGAR]);
       } else this.#cerrar(c, /^available$/i.test(estado) ? 'desenchufado' : `pasó a ${recorteSeguro(estado || 'sin estado', 20)}`, ahora);
     }
-    return sinCargar;
+    return { sinCargar, aparecidas };
+  }
+
+  /// ¿Un caso agotado resultó estar cargando? (el vivo de Dhemax puede ir atrasado, 29-12). Solo si es la misma
+  /// conexión: si se la vio Available después de decidir, puede ser otro bus.
+  #aparecio(c, v, cargas, casos) {
+    if (this.modo !== 'activo' || c.resultado !== 'agotado' || c.aparecio) return false;
+    const conex = this.conex.get(c.pistola);
+    if (!conex?.conocida || !(conex.desde <= c.decidido)) return false;
+    const turno = this.turno?.dato?.turno; // el último leído: aquí no se lee
+    if (turno && turno !== c.turno) return false;
+    if (casos.some((x) => x !== c && x.pistola === c.pistola && (!x.fin || x.decidido > c.decidido))) return false;
+    return cargandoYa(v) || cargasDesde(cargas, c.pistola, c.decidido).some(conEnergia);
+  }
+
+  /// Cierra el aviso de "intentos y la carga no partió". No cambia el resultado del caso; si la escritura falla,
+  /// no se marca y se reintenta en la pasada siguiente.
+  async #resolverAparecidas(casos, ahora) {
+    if (!this.resolverAviso) return;
+    for (const c of casos) {
+      try {
+        await this.resolverAviso({ pistola: c.pistola, turno: c.turno });
+      } catch (e) {
+        this.log(`Inicio auto: no se pudo resolver el aviso (${codigo(e)})`);
+        continue;
+      }
+      c.aparecio = ahora;
+      this.sucio = true;
+      this.log(`Inicio auto (activo): ${c.pistola} apareció cargando después de agotar los intentos; aviso resuelto`);
+    }
   }
 
   /// Cargas partidas hace poco: se publican para que el robot del patio deje el SGDC cargando (y si dejan de cargar).
@@ -927,12 +960,26 @@ export function avisarFirestore(db, { marca = null } = {}) {
   };
 }
 
+/// Marca resuelto el aviso de intentos agotados: 1 escritura, sin leer. Si el aviso no existe, no hay nada que hacer.
+export function resolverAvisoFirestore(db, { marca = null } = {}) {
+  return async ({ pistola, turno }) => {
+    const en = marca ? marca() : await marcaServidor();
+    try {
+      await db.collection('errores').doc(`inicio_auto_${pistola}_${turno}`)
+        .update({ resuelto: true, resueltoPor: 'Robot inicio automático', resueltoEn: en });
+    } catch (e) {
+      if (e.code !== 5) throw e; // 5 = no existe
+    }
+  };
+}
+
 /// Las lecturas y escrituras reales. RTDB se abre recién al leer el patio (con el modo apagado, nunca).
 export function dependenciasFirestore(db) {
   const ref = () => db.doc('privado/inicioAuto');
   return {
     pedirInicio: pedirInicioFirestore(db),
     avisar: avisarFirestore(db),
+    resolverAviso: resolverAvisoFirestore(db),
     leerModo: async () => (await db.doc('config/inicioAuto').get()).data(),
     leerCasos: async () => (await ref().get()).data()?.casos ?? [],
     guardarCasos: async (casos) => {

@@ -34,8 +34,8 @@ import { autoQuitarOTSalida, autoSanCarlos, nuevoEstado } from './auto_san_carlo
 import { inicioDelServicio, saleDelTerminalCH } from './ruta_planillon.mjs';
 import readline from 'node:readline';
 import {
-  CAMPO_SERVICIOS, SERVICIOS_I, SERVICIOS_R, SesionIcr, bloqueDeAhora, diaChile, esErrorDeRed, fechaIcr, minutoChile,
-  sentidoDe,
+  CAMPO_SERVICIOS, ErrorIcr, SERVICIOS_I, SERVICIOS_R, SesionIcr, bloqueDeAhora, diaChile, esErrorDeRed, fechaIcr,
+  minutoChile, sentidoDe,
 } from './planillon_icr.mjs';
 
 /// Horario del robot (hora de Chile, minutos desde medianoche). 24 h desde el 06-12 (antes 05:00 → 00:30):
@@ -184,6 +184,44 @@ export function fusionarBloque(salidas, servicio, bloque, lista, minuto, flota =
     }
   }
   return fuera;
+}
+
+/**
+ * Lee los bloques [leer] de cada servicio. Un bloque que el ICR no puede dar no bota los demás:
+ * en el primer intento de la pasada se lanza (puede ser la sesión vencida), salvo que ya esté en [malos]
+ * (falló en esta corrida después de entrar de nuevo); en el [reintento] se salta. Si no se pudo leer ninguno,
+ * se lanza y no se anota nada. Red y login se lanzan siempre.
+ * Devuelve { nuevas: [{ servicio, bloque, salidas }], fallidos: [{ servicio, bloque, nombre, error }] }.
+ */
+export async function leerBloques(sesion, servicios, leer, { reintento, malos, avisado = new Set(), log = console.warn }) {
+  const nuevas = [];
+  const fallidos = [];
+  let leidos = 0;
+  for (const servicio of servicios) {
+    for (const bl of leer) {
+      const k = `${servicio}|${bl.id}`;
+      let r;
+      try {
+        r = await sesion.bloque(servicio, bl.id);
+      } catch (e) {
+        if (!(e instanceof ErrorIcr) || e.login || esErrorDeRed(e) || (!reintento && !malos.has(k))) throw e;
+        fallidos.push({ servicio, bloque: bl.id, nombre: bl.nombre, error: e });
+        continue;
+      }
+      leidos++;
+      malos.delete(k);
+      // Si el ICR devolvió otro bloque que el pedido, no se mezcla (quedaría con la etiqueta equivocada).
+      if (r.id !== bl.id) {
+        if (!avisado.has('otro bloque')) log(`[${horaChile()}] Planillón: pedí el bloque ${bl.id} de ${servicio} y llegó el ${r.id}; se ignora.`);
+        avisado.add('otro bloque');
+        continue;
+      }
+      nuevas.push({ servicio, bloque: bl.id, salidas: r.salidas });
+    }
+  }
+  if (fallidos.length && !leidos) throw fallidos[0].error;
+  for (const f of fallidos) malos.add(`${f.servicio}|${f.bloque}`);
+  return { nuevas, fallidos };
 }
 
 /// ¿Hay alguna salida esperando hora real que digiCAR podría dar? (para no leer digicar/flota de más)
@@ -337,7 +375,9 @@ export async function correrPlanillon({
   let n = 0;
   let ultimoDigicar = 0;
   let servicios = null; // R e I, se piden a la página una vez por corrida
-  let avisoBloque = false;
+  const avisado = new Set(); // avisos del log de una sola vez
+  const malos = new Set(); // servicio|bloque que el ICR no dio ni entrando de nuevo (no se vuelve a entrar por ellos)
+  let errorBloque = null; // bloque actual o siguiente sin leer en la pasada: va a ERRORES
   let lecturasDigicar = 0;
   let notas = []; // lo que pasó en la pasada, para el log
   const estadoSanCarlos = nuevoEstado(); // OT San Carlos al salir en 114/104: qué salidas ya se procesaron
@@ -345,7 +385,7 @@ export async function correrPlanillon({
   const sesion = new SesionIcr(usuario, claveIcr);
 
   /// Lee los bloques que tocan y actualiza `salidas`. Devuelve el bloque actual (o null).
-  const pasada = async () => {
+  const pasada = async (reintento = false) => {
     if (!sesion.dentro) {
       try {
         await sesion.entrar();
@@ -376,20 +416,14 @@ export async function correrPlanillon({
     const b = bloqueDeAhora(bloques, minuto);
     if (!b) return null;
     const leer = [b.actual, b.siguiente, minuto - b.actual.desde < ANTERIOR_MIN ? b.anterior : null].filter(Boolean);
-    const nuevas = [];
-    for (const servicio of servicios) {
-      for (const bl of leer) {
-        const r = await sesion.bloque(servicio, bl.id);
-        // Si el ICR devolvió otro bloque que el pedido, no se mezcla (quedaría con la etiqueta equivocada).
-        if (r.id !== bl.id) {
-          if (!avisoBloque) console.warn(`[${horaChile()}] Planillón: pedí el bloque ${bl.id} de ${servicio} y llegó el ${r.id}; se ignora.`);
-          avisoBloque = true;
-          continue;
-        }
-        nuevas.push({ servicio, bloque: bl.id, salidas: r.salidas });
-      }
+    const { nuevas, fallidos } = await leerBloques(sesion, servicios, leer, { reintento, malos, avisado });
+    if (fallidos.length) {
+      const nombres = (l) => l.map((f) => `${f.servicio} ${f.nombre || f.bloque}`).join(', ');
+      notas.push(`bloque sin leer: ${nombres(fallidos)}`);
+      const graves = fallidos.filter((f) => f.bloque !== b.anterior?.id); // el anterior solo va al log
+      if (graves.length) errorBloque = new Error(`bloque sin leer (${nombres(graves)}): ${graves[0].error.message}`);
     }
-    // Recién con todo leído se reemplaza (ver fusionarBloque).
+    // Recién con todo leído se reemplaza (ver fusionarBloque); lo que no se leyó queda como estaba.
     let fuera = 0;
     for (const { servicio, bloque, salidas: l } of nuevas) fuera += fusionarBloque(salidas, servicio, bloque, l, minuto, flota);
     if (fuera) notas.push(`${fuera} salida${fuera === 1 ? '' : 's'} ya no figura${fuera === 1 ? '' : 'n'} en el ICR`);
@@ -417,9 +451,11 @@ export async function correrPlanillon({
       dia = diaChile();
       salidas = {};
       bloques = null;
+      malos.clear();
       console.log(`[${horaChile()}] Planillón: día nuevo (${dia}), parte de cero.`);
     }
     notas = [];
+    errorBloque = null;
     let ok = true;
     let error = null;
     let actual = null;
@@ -433,7 +469,7 @@ export async function correrPlanillon({
         console.warn(`[${horaChile()}] Planillón: ${e.message} · reintento`);
         if (e.sesion || e.login) sesion.dentro = false;
         if (!esErrorDeRed(e)) bloques = null;
-        actual = await pasada();
+        actual = await pasada(true);
       }
     } catch (e) {
       ok = false;
@@ -461,7 +497,8 @@ export async function correrPlanillon({
 
     // Aviso en ERRORES (máx. 1 por hora; las fallas de red no).
     let avisar = false;
-    if (fallo && !esErrorDeRed(fallo) && Date.now() - ultimoAviso >= AVISO_ERROR_MS) {
+    const paraAviso = fallo ?? errorBloque;
+    if (paraAviso && !esErrorDeRed(paraAviso) && Date.now() - ultimoAviso >= AVISO_ERROR_MS) {
       avisar = true;
       ultimoAviso = Date.now();
     }
@@ -482,7 +519,7 @@ export async function correrPlanillon({
         ...(ultimoAviso ? { avisoError: FS.Timestamp.fromMillis(ultimoAviso) } : {}),
         ...(pausar ? { pausaHasta: FS.Timestamp.fromMillis(Date.now() + PAUSA_LOGIN_MS) } : {}),
       });
-      if (avisar) await anotarError(db, fallo);
+      if (avisar) await anotarError(db, paraAviso);
       escrituras++;
       escrito = firma;
       busesEscritos = buses;
